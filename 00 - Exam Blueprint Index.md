@@ -15,11 +15,11 @@ tags: [databricks, de-pro, blueprint, index]
 
 | Domain Folder | Exam Sections Covered | Notes & Status |
 | :--- | :--- | :--- |
-| [[01 - Pipelines & Ingestion]] | S1 (core), S2, S3 expectations | [[01 - Lakeflow Declarative Pipelines]] (`complete`) · [[02 - Structured Streaming]] (`complete`) · [[03 - Auto Loader]] (`complete`) · [[04 - Lakeflow Connect, Sharing & Federation]] (`complete`) |
-| [[02 - Optimization, SQL & Modeling]] | S5 (15%), S3 (12%), S9 (5%), S1 UDFs | [[01 - Delta Optimization, Caching & Query Profile]] (`complete`) · [[02 - Batch Delta, Advanced SQL & VARIANT]] (`complete`) · [[03 - UDFs & AI Functions]] (`complete`) · [[04 - Data Modeling & Metric Views]] (`complete`) |
-| [[03 - Jobs, Compute & CI-CD]] | S1 (DABs/Jobs/Compute/Test), S8 (10%) | [[01 - Declarative Automation Bundles & CI-CD]] (`complete`) · [[02 - Lakeflow Jobs & Compute Config]] (`complete`) · [[03 - Testing & Debugging]] (`complete`) |
-| [[04 - Governance, Security & Compliance]] | S6 (8%), S7 (5%) | [[01 - Access Control & Permission Inheritance]] (`complete`) · [[02 - ABAC, PII Masking, Tags & GDPR]] (`complete`) |
-| [[05 - Observability & Interfaces]] | S4 (10%), cross-cutting S1/S8 | [[01 - System Tables]] (`complete`) · [[02 - Lakehouse Alerts & Event Logs]] (`complete`) · [[03 - Databricks CLI]] (`complete`) · [[04 - Databricks REST API & SDK]] (`complete`) |
+| **01 - Pipelines & Ingestion** | S1 (core), S2, S3 expectations | [[01 - Lakeflow Declarative Pipelines]] (`complete`) · [[02 - Structured Streaming]] (`complete`) · [[03 - Auto Loader]] (`complete`) · [[04 - Lakeflow Connect, Sharing & Federation]] (`complete`) |
+| **02 - Optimization, SQL & Modeling** | S5 (15%), S3 (12%), S9 (5%), S1 UDFs | [[01 - Delta Optimization, Caching & Query Profile]] (`complete`) · [[02 - Batch Delta, Advanced SQL & VARIANT]] (`complete`) · [[03 - UDFs & AI Functions]] (`complete`) · [[04 - Data Modeling & Metric Views]] (`complete`) |
+| **03 - Jobs, Compute & CI-CD** | S1 (DABs/Jobs/Compute/Test), S8 (10%) | [[01 - Declarative Automation Bundles & CI-CD]] (`complete`) · [[02 - Lakeflow Jobs & Compute Config]] (`complete`) · [[03 - Testing & Debugging]] (`complete`) |
+| **04 - Governance, Security & Compliance** | S6 (8%), S7 (5%) | [[01 - Access Control & Permission Inheritance]] (`complete`) · [[02 - ABAC, PII Masking, Tags & GDPR]] (`complete`) |
+| **05 - Observability & Interfaces** | S4 (10%), cross-cutting S1/S8 | [[01 - System Tables]] (`complete`) · [[02 - Lakehouse Alerts & Event Logs]] (`complete`) · [[03 - Databricks CLI]] (`complete`) · [[04 - Databricks REST API & SDK]] (`complete`) |
 
 ---
 

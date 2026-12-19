@@ -26,7 +26,7 @@ tags: [databricks, de-pro, cli, dabs, automation]
 | `databricks auth login` | Interactive OAuth (U2M) login to a workspace or account | `--host`, `--profile` / `-p`, `--configure-serverless` (for Databricks Connect). Use **U2M** for local dev and **M2M OAuth (service principal)** for CI/CD. |
 | `databricks auth profiles` | Lists configured profiles in `~/.databrickscfg` and validity | Useful for verifying which profile is active before running commands. |
 | `databricks current-user me` | Prints the authenticated user or service principal identity | Quick verification step in CI/CD troubleshooting. |
-| `-p` / `--profile <name>` | Selects a profile from `~/.databrickscfg` | Inside a bundle folder, bundle commands use `databricks.yml` auth by default; pass `-p` *without* `-t` to override auth. |
+| `-p` / `--profile <name>` | Selects a profile from `~/.databrickscfg` | **`[SILENT BUG]`** *(ignored inside bundle)* — Inside a bundle folder, bundle commands use `databricks.yml` auth by default; pass `-p` *without* `-t` to override auth. |
 | `-o` / `--output <fmt>` | Sets CLI output format (`text` or `json`) | `json` is standard in CI/CD scripts to parse IDs (`run_id`, `job_id`). |
 | `--json <payload\|@file>` | Passes a raw JSON request body to REST-backed commands | Used heavily with `jobs create`, `jobs repair-run`, `pipelines create`, etc. |
 | `-h` / `--help` | Prints usage for any command group or subcommand | `databricks <group> <cmd> -h`. |
@@ -36,12 +36,12 @@ tags: [databricks, de-pro, cli, dabs, automation]
 | Command | Optional Parameters | What It Does & Exam Nuances |
 | :--- | :--- | :--- |
 | `databricks bundle init [template]` | `--output-dir`, `--config-file` | Scaffolds a new bundle project (`databricks.yml`, `resources/`, `src/`) from a default or custom template. |
-| `databricks bundle validate` | `-t` / `--target <env>`, `--var "<k>=<v>"`, `-o json` | Checks YAML syntax, expands `${...}` substitutions, and catches invalid keys. **Read-only:** never deploys, never compares against remote workspace state, and never runs code. |
+| `databricks bundle validate` | `-t` / `--target <env>`, `--var "<k>=<v>"`, `-o json` | **`[SILENT BUG]`** *(misses remote drift/SQL errors)* — Checks YAML syntax, expands `${...}` substitutions, and catches invalid keys. **Read-only:** never deploys, never compares against remote workspace state, and never runs code. |
 | `databricks bundle plan` | `-t` / `--target <env>`, `-o json` | Previews exact create/update/delete actions against the remote workspace without applying changes (like `terraform plan`). |
 | `databricks bundle summary` | `-t` / `--target <env>` | Prints the resolved bundle identity, expanded config, and deep links to deployed workspace resources. |
-| `databricks bundle deploy` | `-t` / `--target <env>`, `--var "<k>=<v>"`, `--auto-approve`, `--force`, `--force-lock`, `--fail-on-active-runs`, `--select <res>`, `--cluster-id <id>`, `--plan <file>` | Uploads code/wheels and creates/updates resources in the target workspace. **Does not run** jobs or pipelines. Removing a resource from YAML and redeploying deletes it remotely. |
-| `databricks bundle run <key>` | `-t` / `--target <env>`, `--params <k>=<v>`, `--only <task1,task2>`, `--no-wait`, `--refresh-all`, `--full-refresh-all`, `--validate-only` | Triggers an already-deployed job or pipeline by its **YAML resource key** (not its display name). Pipeline-specific flags: `--validate-only` (graph check), `--refresh-all`, `--full-refresh-all`. |
-| `databricks bundle destroy` | `-t` / `--target <env>`, `--auto-approve`, `--force-lock` | Permanently deletes all deployed jobs, pipelines, and uploaded bundle files for that target (ideal for tearing down ephemeral CI/CD PR targets). |
+| `databricks bundle deploy` | `-t` / `--target <env>`, `--var "<k>=<v>"`, `--auto-approve`, `--force`, `--force-lock`, `--fail-on-active-runs`, `--select <res>`, `--cluster-id <id>`, `--plan <file>` | **`[SILENT BUG]`** *(remote delete)* — Uploads code/wheels and creates/updates resources in the target workspace (**does not run** jobs or pipelines). Removing a resource from YAML and redeploying deletes it remotely. |
+| `databricks bundle run <key>` | `-t` / `--target <env>`, `--params <k>=<v>`, `--only <task1,task2>`, `--no-wait`, `--refresh-all`, `--full-refresh-all`, `--validate-only` | **`[ERROR]`** *(if given display name instead of YAML resource key)* — Triggers an already-deployed job or pipeline (**waits by default**; pass `--no-wait` to detach). Pipeline-specific flags: `--validate-only` (graph check), `--refresh-all`, `--full-refresh-all`. |
+| `databricks bundle destroy` | `-t` / `--target <env>`, `--auto-approve`, `--force-lock` | **`[SILENT BUG]`** *(permanent deletion if wrong target)* — Deletes all deployed jobs, pipelines, and uploaded bundle files for that target (ideal for tearing down ephemeral CI/CD PR targets). |
 | `databricks bundle generate <type>` | `--existing-id <id>`, `--existing-job-id`, `--existing-pipeline-id`, `--bind`, `--resource`, `--force`, `--watch` | **`[SILENT BUG]`** — Exports an existing UI-created `job`, `pipeline`, `dashboard`, `app`, or `genie-space` into bundle YAML. Without `--bind`, the next deploy creates a **duplicate** resource. |
 | `databricks bundle deployment bind <key> <id>` | `-t` / `--target <env>`, `--auto-approve`, `--force-lock` | Links a bundle YAML resource to an existing remote resource (numeric job ID, pipeline UUID, or `catalog.schema` path) so future deploys update it in place without rebuilding. |
 | `databricks bundle deployment unbind <key>` | `-t` / `--target <env>`, `--force-lock` | Detaches a remote resource from bundle state so future deploys stop managing (or deleting) it. |
@@ -58,7 +58,7 @@ tags: [databricks, de-pro, cli, dabs, automation]
 
 | Command | Optional Parameters | What It Does & Exam Nuances |
 | :--- | :--- | :--- |
-| `databricks jobs run-now <job_id>` | `--json`, `--job-parameters`, `--no-wait` | Triggers an existing saved job immediately and returns its `run_id`. |
+| `databricks jobs run-now <job_id>` | `--json`, `--job-parameters`, `--no-wait` | Triggers an existing saved job immediately (**waits by default**; pass `--no-wait` to detach) and returns its `run_id`. |
 | `databricks jobs repair-run <run_id>` | `--rerun-all-failed-tasks`, `--rerun-tasks`, `--json` (with parameter overrides) | **`[SUBOPTIMAL: Cost]`** if skipped — Re-runs only failed/specified tasks and their downstream dependents inside the **original run** without re-executing succeeded upstream tasks. |
 | `databricks jobs list-runs` | `--job-id`, `--active-only`, `--completed-only`, `--limit` | Lists job runs in descending order by start time to find failed `run_id`s. |
 | `databricks jobs get-run <run_id>` | `--include-history`, `--page-token` | Fetches run status, task states, repair history, and parameters (paginates arrays > 100 items). |
@@ -82,6 +82,10 @@ tags: [databricks, de-pro, cli, dabs, automation]
 | `databricks pipelines clone <pipeline_id>` | `--json` | Clones a legacy Hive Metastore pipeline into a new **Unity Catalog** pipeline and starts an update. |
 | `databricks pipelines logs` / `deploy` / `apply-environment` / `generate` | `[KEY]`, `-t` / `--target`, `--existing-pipeline-dir` | Bundle-integrated pipeline workflow commands (require `databricks.yml` in the project root) for viewing update logs, syncing environments, or scaffolding pipeline YAML. |
 
+> [!info]- Deep Dive: CLI Auth Precedence & Blocking vs. Non-Blocking Execution in CI/CD
+> - **Credential Resolution Order:** Explicit CLI flags (`--host`, `-p`) → env vars (`DATABRICKS_HOST`, `DATABRICKS_CLIENT_ID`/`SECRET`, `DATABRICKS_TOKEN`) → `databricks.yml` target auth (inside bundle folders!) → `~/.databrickscfg` `DEFAULT` profile.
+> - **Blocking Defaults:** Both `databricks bundle run` and `databricks jobs run-now` **block until terminal state** by default and exit non-zero on job failure — pass **`--no-wait`** when you only want to trigger and exit. Conversely, `databricks bundle deploy` **never runs** any job or pipeline.
+
 ---
 
 ## Tier 2: Should Know
@@ -104,7 +108,7 @@ tags: [databricks, de-pro, cli, dabs, automation]
 
 | Command | Optional Parameters | What It Does & Exam Nuances |
 | :--- | :--- | :--- |
-| `databricks workspace import` / `import-dir` | `--file`, `--format` (`SOURCE`, `DBC`, `JUPYTER`, `AUTO`), `--language` (`PYTHON`, `SQL`, `SCALA`, `R`), `--overwrite` | Uploads notebooks or workspace files directly. **Exam trap:** Copying notebooks via `workspace import` alone does not manage job/pipeline definitions or environment overrides — prefer Declarative Automation Bundles. |
+| `databricks workspace import` / `import-dir` | `--file`, `--format` (`SOURCE`, `DBC`, `JUPYTER`, `AUTO`), `--language` (`PYTHON`, `SQL`, `SCALA`, `R`), `--overwrite` | **`[SUBOPTIMAL: No IaC]`** — Uploads notebooks or workspace files directly. Copying notebooks via `workspace import` alone does not manage job/pipeline definitions or environment overrides — prefer Declarative Automation Bundles. |
 | `databricks workspace export` / `export-dir` | `--file`, `--format`, `--overwrite` | Downloads notebooks/directories from the workspace. |
 | `databricks workspace list` / `mkdirs` / `delete` / `get-status` | `--recursive` / `-r` | Manages workspace folder structure and checks object metadata. |
 
@@ -113,14 +117,14 @@ tags: [databricks, de-pro, cli, dabs, automation]
 | Command | Optional Parameters | What It Does & Exam Nuances |
 | :--- | :--- | :--- |
 | `databricks alerts-v2 create-alert` / `update-alert` / `list-alerts` / `get-alert` / `delete-alert` | `--json`, `<id>` | Automates updated Lakehouse SQL alerts (thresholds, schedules, notification destinations) via CLI. |
-| `databricks system-schemas enable` / `disable` / `list` | `<metastore_id> <schema_name>` | Enables Unity Catalog system table schemas (`billing`, `compute`, `access`, `lakeflow`) on a metastore. |
+| `databricks system-schemas enable` / `disable` / `list` | `<metastore_id> <schema_name>` | **`[ERROR]`** *(if unenabled)* — Enables Unity Catalog system table schemas (`billing`, `compute`, `access`, `lakeflow`) on a metastore (Account/Metastore Admin required). |
 
 ---
 
 > [!note]- Tier 3: Curveballs & Niche Edge Cases
-> - **Profile override inside a bundle directory:** Inside a bundle folder, `bundle` commands use `databricks.yml` auth by default — pass `-p <profile>` *without* `-t` to override auth.
-> - **`--select` scope:** `databricks bundle deploy --select <res>` deploys only specified resources and upstream dependencies — **dev workspaces only**, never production.
-> - **`bundle sync --watch`:** Syncs local file changes rapidly during dev iteration without running a full deploy.
+> - **`[SILENT BUG]` Profile override inside a bundle directory:** Inside a bundle folder, `bundle` commands use `databricks.yml` auth by default — pass `-p <profile>` *without* `-t` to override auth.
+> - **`[SUBOPTIMAL: Risk]` `--select` scope:** `databricks bundle deploy --select <res>` deploys only specified resources and upstream dependencies — **dev workspaces only**, never production.
+> - **`[SUBOPTIMAL: Latency]` `bundle sync --watch`:** Syncs local file changes rapidly during dev iteration without running a full deploy.
 
 > [!example]- Core CLI Recipes (Auth, DABs CI/CD, Job Repair & UC Volumes)
 > ```bash
@@ -139,7 +143,7 @@ tags: [databricks, de-pro, cli, dabs, automation]
 > databricks jobs get-run-output <task_run_id>           # MUST pass child TASK run_id (5 MB / 60-day cap)
 >
 > # 4. Upload a wheel to a Unity Catalog Volume (replaces legacy dbfs CLI)
-> databricks fs cp ./dist/pkg-1.0.0-py3-none-any.whl dbfs:/Volumes/prod/ops/wheels/ --overwrite
+> databricks fs cp ./dist/pkg-1.0.0-py3-none-any.whl dbfs:/Volumes/prod/ops/wheels/ --overwrite  # default: fails [ERROR] if dest exists
 > ```
 
 > [!question]- Spot the Bug / Quick Self-Check

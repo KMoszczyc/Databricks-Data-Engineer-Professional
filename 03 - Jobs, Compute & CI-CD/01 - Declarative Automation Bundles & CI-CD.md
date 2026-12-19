@@ -43,7 +43,8 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 | :--- | :--- | :--- |
 | **Resource names** | Prefixed with `[dev <user>]` | Unprefixed canonical names |
 | **Schedules / triggers** | Paused by default (override one job via `schedule.pause_status: UNPAUSED`) | Active / unpaused |
-| **Pipelines** | Development mode | Production mode |
+| **Pipelines** | Forces `development: true` | **`[ERROR]`** *(validation)* if any pipeline explicitly sets `development: true` |
+| **Cluster override (`--cluster-id`)** | Allowed (rapid testing on an existing interactive cluster) | **`[ERROR]`** *(rejected)* — prod must use its declared compute |
 | **Execution identity (`run_as`)** | Developer identity | Service principal (`service_principal_name`) |
 | **`--select` flag** | Allowed (partial deploy for fast iteration) | **Never use in prod** (`[SUBOPTIMAL]` / drift risk) |
 
@@ -53,9 +54,14 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 | :--- | :--- | :--- | :--- |
 | **Bundle Identity Collision** | Two teams share a workspace + SP with default `workspace.root_path` and identical `bundle.name` & target | Set unique `bundle.name` or explicit `workspace.root_path` (e.g., `/Shared/.bundle/${bundle.name}/${bundle.target}`) | **`[SILENT BUG]`** — Second team's deploy collides with and overwrites/deletes the first team's managed resources! |
 | **Serverless Wheel Caching** | Redeploying edited `src/` wheel code without changing version | Set **`dynamic_version: true`** under `artifacts.<name>` (or bump version in `pyproject.toml`) | **`[SILENT BUG]`** — Serverless may execute the cached older `.whl` if the version string matches the prior deploy. |
-| **Adopting Existing UI Resources** | Running `bundle generate` without `--bind`, or deleting a resource from YAML | `databricks bundle generate job --existing-job-id <id> --bind` (or `bundle deployment bind <key> <id>`) | **`[SILENT BUG]`** — Without `--bind`, the next `deploy` creates a **duplicate** resource. Removing a resource from YAML + `deploy` **deletes it remotely** (use `unbind` to detach safely). |
-| **Bundle Deploy Flags** | Using `--force-lock` for Git branch restrictions, or expecting `validate` to diff remote state | `--force-lock` = stale lock ONLY; `--force` = branch/content overrides; `--fail-on-active-runs` = abort if jobs running; `plan` = remote diff | **`[ERROR]` / `[SILENT BUG]`** — Misusing `--force-lock` does not bypass `git.branch` checks; `validate` only inspects local YAML syntax & variable expansion. |
-| **Git Folders (`repos`) Traps** | Pulling via `PATCH /api/2.0/repos/{id}` with uncommitted UI edits, passing `branch` + `tag`, or toggling `sparse_checkout` later | Commit before pulling; pass **either** `branch` **or** `tag` (mutually exclusive); enable `sparse_checkout` **at creation time only** | **`[SILENT BUG]` / Data Loss** — `repos update` permanently wipes uncommitted workspace changes without warning! Passing `tag` enters detached `HEAD`. **`[ERROR]`** toggling `sparse_checkout` after creation. |
+| **Adopting Existing UI Resources** | Running `bundle generate` without `--bind`, or deleting a resource from YAML | `databricks bundle generate job --existing-job-id <id> --bind` (or `bundle deployment bind <key> <id>`); run `bundle deployment unbind <key>` **before** removing it from YAML | **`[SILENT BUG]`** *(duplicate / deleted resource)* — Without `--bind`, the next `deploy` creates a **duplicate** resource. Removing a bound resource from YAML + `deploy` **deletes it remotely**. **`[ERROR]`** *(bind fails)* — Mismatched resource type/ID passed to `deployment bind`. |
+| **Bundle Deploy Flags** | Using `--force-lock` for Git branch restrictions, or expecting `validate` to diff remote state | `--force-lock` = stale lock ONLY; `--force` = branch/content overrides; `--fail-on-active-runs` = abort if jobs running; `plan` = remote diff | **`[ERROR]`** *(deploy aborted)* — Local branch ≠ `git.branch` without `--force`; passing `--force-lock` instead of `--force` still fails the branch check; `--fail-on-active-runs` while a managed job/pipeline runs. **`[SILENT BUG]`** *(false confidence)* — `validate` checks **local YAML & variables only**: it never detects remote drift (`bundle plan`) or broken pipeline SQL (`bundle run <pipe> --validate-only`). |
+| **Git Folders (`repos`) Traps** | Pulling via `PATCH /api/2.0/repos/{id}` with uncommitted UI edits, passing `branch` + `tag`, or toggling `sparse_checkout` later | Commit before pulling; pass **either** `branch` **or** `tag` (mutually exclusive); enable `sparse_checkout` **at creation time only** | **`[SILENT BUG]`** *(data loss)* — `repos update` permanently wipes uncommitted workspace changes without warning, and only syncs code (never deploys jobs/pipelines). Passing `tag` enters detached `HEAD`. **`[ERROR]`** *(API rejects)* — `branch` + `tag` together, or toggling `sparse_checkout` after creation. |
+
+> [!info]- Deep Dive: How DABs Remote State Reconciliation, `bind`/`unbind` & Wheel `dynamic_version` Work Under the Hood
+> - **Remote State Lives in the Workspace:** `bundle deploy` stores a Terraform-backed deployment state file plus a deployment **lock** under `<workspace.root_path>/state` in the target workspace. Every deploy diffs YAML against *that* state: resources present in state but missing from YAML are **destroyed**. This is why two repos sharing the same `bundle.name` + target + SP (same default `root_path`) reconcile away each other's jobs, and why a CI runner killed mid-deploy leaves a lock that only `--force-lock` clears.
+> - **`bind` / `unbind`:** `bind` writes an existing remote resource ID into state so the next deploy **updates** it in place instead of creating a duplicate. `unbind` removes the ID from state so later YAML removal stops deleting the live resource.
+> - **`dynamic_version: true`:** During `bundle deploy`, the CLI patches the wheel's version metadata with a build timestamp (e.g., `0.1.0+20261219174512`). Serverless environments cache resolved virtualenvs by wheel name + version, so a new version string forces a reinstall instead of silently reusing stale cached code.
 
 ---
 
@@ -68,16 +74,21 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 | **CI/CD Authentication** | Storing a human user's Personal Access Token (PAT) in GitHub Actions / Azure DevOps secrets | Authenticate CI/CD via **OAuth M2M (Service Principal)** (`DATABRICKS_CLIENT_ID` + `DATABRICKS_CLIENT_SECRET`) + `run_as` SP | **`[SUBOPTIMAL: Security]`** — PATs expire, tie prod automation to a person, and risk privilege over-scoping. |
 | **Git Repo Hygiene** | Committing large datasets or built `.whl` binaries into Databricks Git Folders | Store wheels/data in **Unity Catalog Volumes** (`/Volumes/...`); ignore build outputs in `.gitignore` / `.databricksignore` | **`[SUBOPTIMAL: Latency / Limit]`** — Bloating Git folders slows checkouts and can hit workspace repo file/size limits. |
 | **Git Branch Protection** | Deploying `prod` target from a developer feature branch | Set `git.branch: main` on bundle root (blocks deploys from non-`main` branches unless `--force` is passed) | **`[SILENT BUG]`** if omitted — accidental unreviewed code deployed to production. |
+| **`presets:` & `permissions:` Overrides** | Expecting resource-level `permissions:` to *add to* target-level grants, or presets to lose to `mode` | Precedence: **resource YAML > `targets.<env>.presets` > `mode` defaults** (`name_prefix`, `pipelines_development`, `trigger_pause_status`, `jobs_max_concurrent_runs`); repeat every required group in resource-level `permissions:` | **`[SILENT BUG]`** *(ACL wipe)* — Resource-level `permissions:` **replaces** (does not merge with) target-level `permissions:` for that resource, and every `bundle deploy` overwrites manual UI ACL edits — omitting an admin/viewer group silently strips their access. |
+
+> [!info]- Deep Dive: Permissions & Presets Precedence Hierarchy (Avoiding Silent ACL Wipes in Production)
+> - **Layering order:** `mode: development/production` supplies opinionated defaults → `presets:` overrides those defaults for the whole target → properties set directly on a resource override both. Example: `mode: development` pauses triggers, but `presets: trigger_pause_status: UNPAUSED` un-pauses all of them, and a single job's `schedule.pause_status: PAUSED` re-pauses only that job.
+> - **Permissions are declarative, not additive:** DABs treats the effective `permissions:` list as the *complete* ACL. If `targets.prod.permissions` grants `data_analysts: CAN_VIEW` but one job declares its own `permissions:` with only `ops: CAN_MANAGE_RUN`, analysts lose view access on that job after the next deploy. Hotfix grants clicked in the UI are also reverted on the next deploy — keep ACLs in YAML only.
 
 ---
 
 > [!note]- Tier 3: Curveballs & Niche Edge Cases
 > | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Why & Key Caveat |
 > | :--- | :--- | :--- | :--- |
-> | **Variable Precedence** | Same variable defined in root default, target, env var, and CLI flag | Highest wins: **`--var` CLI flag > `BUNDLE_VAR_<name>` env var > `targets.<env>.variables` > root `variables.<name>.default`** | Avoids surprises when overriding catalog/schema names dynamically in CI. |
-> | **`bundle sync --watch`** | Running full `bundle deploy` on every single-line notebook edit during dev | Use `databricks bundle sync -t dev --watch` | Rapidly syncs local file changes to the workspace without triggering full resource reconciliation. |
-> | **Modular `include:` & Templates** | Monolithic 1,000-line `databricks.yml` vs. team-shared templates | Use `include: ["resources/*.yml"]` and `databricks bundle init <custom-template>` | Keeps job/pipeline definitions modular and enforces org-wide project standards. |
-> | **`bundle summary`** | Checking resolved variables and deep links after variable expansion | `databricks bundle summary -t prod` | Prints resolved bundle identity, expanded config, and direct UI links to deployed resources. |
+> | **Variable Precedence** | Same variable defined in root default, target, env var, and CLI flag | Highest wins: **`--var` CLI flag > `BUNDLE_VAR_<name>` env var > `targets.<env>.variables` > root `variables.<name>.default`** | **`[SILENT BUG]`** *(wrong catalog/schema)* — A leftover `BUNDLE_VAR_catalog` in the CI environment silently beats the target's YAML value. |
+> | **`bundle sync --watch`** | Running full `bundle deploy` on every single-line notebook edit during dev | Use `databricks bundle sync -t dev --watch` | **`[SUBOPTIMAL: Latency]`** — Full deploy reconciles every resource; `sync --watch` only pushes changed files (no resource updates). |
+> | **Modular `include:` & Templates** | Monolithic 1,000-line `databricks.yml` vs. team-shared templates | Use `include: ["resources/*.yml"]` and `databricks bundle init <custom-template>` | **`[SUBOPTIMAL: Maintainability]`** — Keeps job/pipeline definitions modular and enforces org-wide project standards. |
+> | **`bundle summary`** | Checking resolved variables and deep links after variable expansion | `databricks bundle summary -t prod` | **`[SILENT BUG]`** *(if skipped)* — Prints resolved bundle identity, expanded config, and direct UI links to deployed resources. |
 
 ---
 
@@ -119,14 +130,17 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 >
 > artifacts:
 >   retail_pkg:
->     type: whl                                      # options: whl | jar | pypi; builds dist/*.whl on deploy
+>     type: whl                                      # options: whl | jar; builds dist/*.whl on deploy
 >     build: python -m build --wheel                 # optional custom build command
 >     dynamic_version: true                          # default: false; appends timestamp so Serverless NEVER runs stale cached wheel!
 >
 > targets:
 >   dev:
->     default: true                                  # used when -t / --target is omitted
->     mode: development                              # prefixes [dev <user>], pauses schedules/triggers, dev pipeline mode
+>     default: true                                  # default: false; exactly one target may be true (used when -t is omitted)
+>     mode: development                              # prefixes [dev <user>], pauses schedules/triggers, dev pipeline mode, allows --cluster-id
+>     presets:                                       # overrides mode defaults; resource-level YAML overrides presets
+>       trigger_pause_status: PAUSED                 # dev mode default: PAUSED; UNPAUSED re-enables all triggers
+>       jobs_max_concurrent_runs: 4                  # dev mode default: 4
 >     workspace:
 >       host: https://adb-dev.cloud.databricks.com
 >     variables:
@@ -136,10 +150,10 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 >     mode: production                               # canonical names, active schedules, prod pipeline mode
 >     workspace:
 >       host: https://adb-prod.cloud.databricks.com
->       root_path: /Shared/.bundle/${bundle.name}/${bundle.target}  # explicit path avoids collisions across shared SPs!
+>       root_path: /Shared/.bundle/${bundle.name}/${bundle.target}  # default: ~/.bundle/${bundle.name}/${bundle.target} (state + lock live here!)
 >     run_as:
 >       service_principal_name: 12345678-abcd-efgh-ijkl-9876543210ab  # prod execution identity (NEVER a personal user!)
->     permissions:
+>     permissions:                                   # FULL ACL list: resource-level permissions REPLACE (not merge with) this block
 >       - level: CAN_VIEW                            # Job/Pipeline ACLs: CAN_VIEW | CAN_MANAGE_RUN | CAN_MANAGE
 >         group_name: data_analysts
 >     variables:

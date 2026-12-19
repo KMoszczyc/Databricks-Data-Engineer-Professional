@@ -39,16 +39,16 @@ Databricks recommends **Jobs API 2.2** for all new and existing clients. Two **2
 | :--- | :--- | :--- | :--- |
 | `/api/2.2/jobs/create` | `POST` | `name`, `tasks`, `environments`, `run_as`, `queue`, `trigger`, `schedule`, `budget_policy_id` | Registers a saved Lakeflow Job and returns `job_id`. |
 | `/api/2.2/jobs/get` | `GET` | `job_id`, `page_token` | Fetches a single job's settings; paginates `tasks`/`job_clusters`/`environments`/`parameters` past 100 elements. |
-| `/api/2.2/jobs/list` | `GET` | `name`, `limit`, `page_token`, `expand_tasks` | Lists saved jobs. **Trap:** Even with `expand_tasks=true`, it never returns tasks past the first 100 — call `jobs/get` to paginate them. |
+| `/api/2.2/jobs/list` | `GET` | `name`, `limit`, `page_token`, `expand_tasks` | **`[SILENT BUG]`** *(truncated tasks)* — Lists saved jobs (default `expand_tasks=false`). Even with `expand_tasks=true`, it never returns tasks past the first 100 — call `jobs/get` to paginate them. |
 | `/api/2.2/jobs/update` | `POST` | `job_id`, `new_settings`, `fields_to_remove` | **Partial edit** of specific job settings without touching omitted fields. |
-| `/api/2.2/jobs/reset` | `POST` | `job_id`, `new_settings` | **Full overwrite** of all job settings. **Trap:** Omitting `schedule` or `tasks` wipes them out. |
-| `/api/2.2/jobs/delete` | `POST` | `job_id` | Deletes a saved job (note: Jobs API uses `POST`, not `DELETE`). |
-| `/api/2.2/jobs/run-now` | `POST` | `job_id`, `job_parameters`, `notebook_params`, `idempotency_token` | Triggers an existing saved job immediately and returns `run_id`. |
-| `/api/2.2/jobs/runs/submit` | `POST` | `run_name`, `tasks`, `environments`, `idempotency_token` | Triggers a **one-time ephemeral run** without saving a job. **Trap:** No retries and no serverless auto-optimization. |
-| `/api/2.2/jobs/runs/get` | `GET` | `run_id`, `include_history`, `page_token`, `only_latest` | Polls run status (`life_cycle_state`, `result_state`), task statuses, and repair history. For `For each` tasks, `only_latest=true` paginates `iterations`. |
-| `/api/2.2/jobs/runs/list` | `GET` | `job_id`, `active_only`, `completed_only`, `start_time_from`, `page_token` | Lists historical/active runs in descending start-time order. |
-| `/api/2.2/jobs/runs/repair` | `POST` | `run_id`, `rerun_all_failed_tasks` or `rerun_tasks`, `latest_repair_id`, `job_parameters` | Re-runs **only** failed/specified tasks and their downstream dependents with optional **parameter overrides**. Pass `latest_repair_id` on subsequent repairs to guarantee sequential ordering. |
-| `/api/2.2/jobs/runs/get-output` | `GET` | `run_id` *(must be the single **task** `run_id`)* | Retrieves `notebook_output.result` (`dbutils.notebook.exit()`) and error tracebacks. **Trap:** 5 MB cap, expires after 60 days, and fails if given the top-level multi-task `run_id`. |
+| `/api/2.2/jobs/reset` | `POST` | `job_id`, `new_settings` | **`[SILENT BUG]`** *(wiped fields)* — **Full overwrite** of all job settings; omitting `schedule` or `tasks` wipes them out. |
+| `/api/2.2/jobs/delete` | `POST` | `job_id` | **`[ERROR]`** if called with `DELETE` — Jobs API is RPC-style (`POST`, not `DELETE`). |
+| `/api/2.2/jobs/run-now` | `POST` | `job_id`, `job_parameters`, `notebook_params`, `idempotency_token` | **`[SILENT BUG]`** *(duplicate runs on retry)* — Pass **`idempotency_token`** (up to 64 chars) so network-timeout retries never launch duplicate runs. Returns `run_id`. |
+| `/api/2.2/jobs/runs/submit` | `POST` | `run_name`, `tasks`, `environments`, `idempotency_token` | **`[SUBOPTIMAL: Prod]`** — Triggers a **one-time ephemeral run** without saving a job. No retries and no serverless auto-optimization. |
+| `/api/2.2/jobs/runs/get` | `GET` | `run_id`, `include_history`, `page_token`, `only_latest` | Polls run status (`life_cycle_state`, `result_state`), task statuses, and repair history (`include_history` default `false`). For `For each` tasks, `only_latest=true` paginates `iterations`. |
+| `/api/2.2/jobs/runs/list` | `GET` | `job_id`, `active_only`, `completed_only`, `start_time_from`, `page_token` | **`[SILENT BUG]`** if checking `has_more` (removed in 2.2) — Check `next_page_token` instead. |
+| `/api/2.2/jobs/runs/repair` | `POST` | `run_id`, `rerun_all_failed_tasks` or `rerun_tasks`, `latest_repair_id`, `job_parameters` | **`[SUBOPTIMAL: Cost]`** if skipped — Re-runs **only** failed/specified tasks and dependents with optional **parameter overrides**. Pass `latest_repair_id` on subsequent repairs for sequential ordering. |
+| `/api/2.2/jobs/runs/get-output` | `GET` | `run_id` *(must be the single **task** `run_id`)* | **`[ERROR]`** *(wrong ID / expired)* — Retrieves `notebook_output.result` (`dbutils.notebook.exit()`) and error tracebacks. **5 MB cap**, expires after **60 days**, and fails if given the top-level multi-task `run_id`. |
 | `/api/2.2/jobs/runs/export` | `GET` | `run_id`, `views_to_export` (`CODE`, `DASHBOARDS`, `ALL`) | Exports rendered notebook views/HTML from a run (distinct from `get-output`, which returns structured exit values/errors). |
 | `/api/2.2/jobs/runs/cancel` & `/cancel-all` | `POST` | `run_id` / `job_id` | Asynchronously cancels a single active run or all active runs of a job. |
 
@@ -74,6 +74,11 @@ Databricks recommends **Jobs API 2.2** for all new and existing clients. Two **2
 | **`w.jobs.repair_run(run_id=..., ...)`** | Reruns only failed/specified tasks with optional `job_parameters` overrides & `latest_repair_id` | **`[SUBOPTIMAL: Cost]`** — Cheaper than calling `run_now()` to restart succeeded upstream tasks. |
 | **Built-in `HTTP 429` / `5xx` Retry** | Automatically honors `Retry-After` and retries with exponential backoff + random jitter | Eliminates fragile hand-rolled retry loops required with raw `requests`. |
 
+> [!info]- Deep Dive: Production Pagination, `HTTP 429` Backoff+Jitter & Idempotent Job Triggering
+> - **Empty Intermediate Pages:** Databricks list endpoints can return `results: []` alongside a **non-empty `next_page_token`** (e.g., when server-side filters skip a shard). Always loop `while next_page_token:` and stop **only** when `next_page_token` is absent or empty.
+> - **Retry-Safe Triggering (`idempotency_token`):** If `POST /api/2.2/jobs/run-now` times out *after* the server queued the job, blindly retrying launches a **duplicate run**. Passing a client-generated `idempotency_token` (up to 64 chars) guarantees the server returns the original `run_id` on retry.
+> - **Why `databricks-sdk` Wins in Python:** `WorkspaceClient` handles unified OAuth auth, `next_page_token` generators (including empty intermediate pages), `HTTP 429` `Retry-After` + exponential backoff + jitter, and async `Wait.result()` waiters out of the box.
+
 ---
 
 ## Tier 2: Should Know
@@ -90,8 +95,8 @@ Databricks recommends **Jobs API 2.2** for all new and existing clients. Two **2
 
 | Endpoint | HTTP | Key Params / Payload Fields | What It Does & Exam Traps |
 | :--- | :--- | :--- | :--- |
-| `/api/2.0/alerts` | `POST` / `GET` | `query_text`, `schedule`, `evaluation`, `run_as`, `parent_path`, `notification` | Creates or lists SQL alerts (updated v2 alerts). `parent_path` is immutable after creation; `run_as` sets the user or service principal identity executing the alert query. |
-| `/api/2.0/alerts/{id}` | `GET` / `PATCH` / `DELETE` | `id`, `update_mask` | Reads alert state (`OK`, `TRIGGERED`, `ERROR`), updates configuration, or deletes the alert. **Trap:** If `empty_result_state` is unset, an empty query result marks the alert `ERROR`. |
+| `/api/2.0/alerts` | `POST` / `GET` | `query_text`, `schedule`, `evaluation`, `run_as`, `parent_path`, `notification` | **`[ERROR]`** if patching `parent_path` later (immutable after creation). Creates or lists SQL Alerts v2; `run_as` sets execution identity. |
+| `/api/2.0/alerts/{id}` | `GET` / `PATCH` / `DELETE` | `id`, `update_mask` | **`[SILENT BUG]`** *(false `ERROR` state)* — If `empty_result_state` is unset, an empty query result marks the alert `ERROR`. Use `notification.retrigger_seconds` (`0`/omitted = notify **once** per incident). |
 
 ### 5. Files API for Unity Catalog Volumes (`/api/2.0/fs/...`)
 
@@ -106,9 +111,13 @@ Replaces legacy `/api/2.0/dbfs/...` for governed files in `/Volumes/<catalog>/<s
 
 | Endpoint | HTTP | Key Params / Payload Fields | What It Does & Exam Traps |
 | :--- | :--- | :--- | :--- |
-| `/api/2.0/sql/statements` | `POST` | `warehouse_id`, `statement`, `catalog`, `schema`, `wait_timeout`, `on_wait_timeout`, `disposition`, `parameters` | Runs SQL queries/DDL/DML on a SQL warehouse over REST (honors Unity Catalog grants). **Traps:** `wait_timeout` defaults to `10s` (range `5s`–`50s`, or `0s` for async); `disposition: INLINE` caps results at **25 MiB** — use `EXTERNAL_LINKS` for larger result sets. |
+| `/api/2.0/sql/statements` | `POST` | `warehouse_id`, `statement`, `catalog`, `schema`, `wait_timeout`, `on_wait_timeout`, `disposition`, `format`, `parameters` | **`[ERROR]`** *(size/format mismatch)* — Defaults: `wait_timeout="10s"` (`"0s"` async, `"5s"`–`"50s"` hybrid), `on_wait_timeout="CONTINUE"` (`"CANCEL"` aborts warehouse!), `disposition="INLINE"` (**25 MiB cap**, **`JSON_ARRAY` only!**), `format="JSON_ARRAY"`. **`EXTERNAL_LINKS`** (up to **100 GiB**) is **required** for `ARROW_STREAM` or `CSV` — pairing them with `INLINE` throws `[ERROR]`! |
 | `/api/2.0/sql/statements/{statement_id}` | `GET` | `statement_id` | Polls async execution status (`PENDING`, `RUNNING`, `SUCCEEDED`, `FAILED`) and fetches result chunks. |
 | `/api/2.0/sql/statements/{statement_id}/cancel` | `POST` | `statement_id` | Cancels an in-flight SQL statement. |
+
+> [!info]- Deep Dive: SQL Statement Execution API Modes (Hybrid `10s` Wait vs. Async `0s` + `INLINE` vs. `EXTERNAL_LINKS`)
+> - **Hybrid (`wait_timeout="10s"` default) vs. Async (`"0s"`):** Short queries return rows immediately in one HTTP call. Long queries hit `wait_timeout` and, under default `on_wait_timeout="CONTINUE"`, keep running on the warehouse while returning `statement_id` for polling (switch to `"CANCEL"` only if callers abandon timed-out queries).
+> - **`INLINE` (25 MiB) vs. `EXTERNAL_LINKS` (100 GiB):** Default `INLINE` embeds `JSON_ARRAY` rows inside the JSON response body (fails past **25 MiB**). Use `EXTERNAL_LINKS` for large exports or whenever requesting **`ARROW_STREAM`** / **`CSV`** — the API returns short-lived pre-signed cloud URLs so clients download chunks straight from storage.
 
 ### 7. Workspace API (`/api/2.0/workspace/...`)
 
@@ -147,8 +156,9 @@ Replaces legacy `/api/2.0/dbfs/...` for governed files in `/Volumes/<catalog>/<s
 > # 1. Trigger a job & WAIT for terminal state (run_now() alone returns an async Wait object!)
 > run = w.jobs.run_now(
 >     job_id=123456,
->     job_parameters={"batch_date": "2026-12-19"},     # pushes down & overrides matching task parameter defaults
-> ).result(timeout=timedelta(minutes=30))              # blocks until TERMINATED; SDK auto-retries HTTP 429 & 5xx!
+>     idempotency_token="daily-orders-2026-12-19",      # default: None; prevents duplicate runs on network retry (<=64 chars)
+>     job_parameters={"batch_date": "2026-12-19"},     # pushes down & overrides matching key-value task defaults
+> ).result(timeout=timedelta(minutes=30))              # default timeout: 20m; blocks until TERMINATED; SDK auto-retries 429 & 5xx!
 >
 > # 2. Inspect individual FAILED task output & repair only failed tasks (saves cost vs full rerun!)
 > if run.state.result_state != RunResultState.SUCCESS:
