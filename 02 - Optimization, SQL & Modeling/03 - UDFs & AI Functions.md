@@ -42,11 +42,16 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 | :--- | :--- | :--- | :--- |
 | **UC SQL UDF** | Writing simple mapping/masking logic as a Python UDF | `CREATE OR REPLACE FUNCTION cat.sch.fn(...) RETURNS ... RETURN ...` | **`[SUBOPTIMAL: Cost + Latency]`** if done in Python. UC SQL UDFs compile directly into Catalyst/Photon and are ideal for ABAC column masks/row filters. |
 | **Pandas vs. Iterator Pandas UDF** | Loading an ML model or large lookup dict inside a plain `Series -> Series` `@pandas_udf` | Use `@pandas_udf("double") def fn(batches: Iterator[pd.Series]) -> Iterator[pd.Series]:` and load state **once before the `for` loop** | **`[SUBOPTIMAL: Memory / Latency]`** — Plain Pandas UDF runs per batch (reloads model repeatedly); Iterator variant initializes once per **partition**. |
-| **Classic Python UDF** | Row-by-row serialization, Photon fallback, or unhandled `None` | Replace with built-in SQL / UC SQL UDF / Pandas UDF; guard `if x is None: return None` | **`[SUBOPTIMAL: Execution Time + Cost]`** (pickle + Photon → JVM fallback). **`[ERROR]`** on unexpected `None` values. |
-| **UC Python UDF `SECRETS` & `environment_version`** | Declaring `SECRETS (...)` with `environment_version = 'None'` or omitting version | Set **`environment_version = '6'`** inside `ENVIRONMENT (...)` | **`[ERROR]`** — `SECRETS (...)` requires `environment_version >= '6'`. On Classic compute, non-`'None'` `environment_version` requires **DBR 18.2+** (Serverless & SQL warehouses support it natively). |
-| **UC Python UDF Isolation & Permissions** | Writing scratch files / calling `eval()` without `STRICT ISOLATION`, or granting callers `READ VOLUME` on wheel volume | Add `STRICT ISOLATION` when mutating state/files/env; grant callers `USE CATALOG`, `USE SCHEMA`, **`EXECUTE`** only | **`[SILENT BUG]`** — Default shared isolation reuses sandboxes across UDFs with the same owner/session (faster & lower memory, but leaks global/filesystem state). Callers do **not** need `READ VOLUME` for the UDF's `.whl`. |
-| **`ai_query` Batch Failures** | Running `ai_query` over millions of rows with default `failOnError` or manual Python loops | Submit **one full-table query** with **`failOnError => false`** and **`responseFormat`** JSON schema; route error rows to DLQ | **`[ERROR]`** — Default `failOnError => true` aborts the entire job on a single malformed generation or rate limit. **`[SUBOPTIMAL: Latency]`** — Never loop row-by-row; let Spark parallelize natively. |
+| **Classic Python UDF** | Row-by-row serialization, Photon fallback, or unhandled `None` | Replace with built-in SQL / UC SQL UDF / Pandas UDF; guard `if x is None: return None` | **`[SUBOPTIMAL: Execution Time + Cost]`** *(pickle + Photon → JVM fallback)*. **`[ERROR]`** *(runtime Python `TypeError`/`AttributeError` on unexpected `None` values)*. |
+| **UC Python UDF `SECRETS` & `environment_version`** | Declaring `SECRETS (...)` with `environment_version = 'None'`, omitting version, or missing owner `READ SECRET` | Set **`environment_version = '6'`** inside `ENVIRONMENT (...)`; grant UDF **owner** `READ SECRET` at create time (callers need `EXECUTE` only) | **`[ERROR]`** *(DDL/runtime)* — `SECRETS (...)` requires `environment_version >= '6'` and owner `READ SECRET` on the 3-level UC secret (`catalog.schema.key`). On Classic compute, requires **DBR 19+ in Standard access mode** (Serverless & Pro/Serverless SQL Warehouses support it natively). **`[SUBOPTIMAL: Security]`** — Never return raw secret values in UDF output. |
+| **UC Python UDF Isolation & Permissions** | Writing scratch files / calling `eval()` without `STRICT ISOLATION`, or granting callers `READ VOLUME` on wheel volume | Add `STRICT ISOLATION` when mutating state/files/env; grant callers `USE CATALOG`, `USE SCHEMA`, **`EXECUTE`** only | **`[SILENT BUG]`** *(cross-call state leak)* — Default shared isolation reuses sandboxes across UDFs with the same owner/session (faster & lower memory, but leaks global/filesystem state). Callers do **not** need `READ VOLUME` for the UDF's `.whl`. |
+| **`ai_query` Batch Failures** | Running `ai_query` over millions of rows with default `failOnError` or manual Python loops | Submit **one full-table query** with **`failOnError => false`** and **`responseFormat`** (JSON Schema or DDL `STRUCT<...>`); route error rows to DLQ | **`[ERROR]`** *(job abort)* — Default `failOnError => true` aborts the entire job on a single malformed generation or rate limit. **`[SUBOPTIMAL: Latency]`** — Never loop row-by-row; let Spark parallelize natively. |
 | **AI Function Cost Trap** | Embedding `ai_query()` / `ai_classify()` inside a standard SQL view queried repeatedly by BI | Materialize once into a Delta table (or incremental Streaming Table for new files/rows) | **`[SUBOPTIMAL: Cost + Latency]`** — A live SQL view re-invokes the LLM on every dashboard refresh. |
+
+> [!info]- Deep Dive: Why UDF Choice Dictates Cost & Speed (Catalyst Inlining vs. Arrow Batches vs. Pickle + Photon Fallback)
+> - **UC SQL UDF (Fastest):** Catalyst **inlines** the SQL expression directly into the query plan — preserving predicate pushdown, column pruning, and native C++ **Photon** vectorization with zero serialization overhead.
+> - **Classic Python UDF (Slowest):** Acts as an opaque black box to Catalyst (blocks filter pushdown), drops Photon back to the JVM, and serializes rows **one by one via Python `pickle`** over a loopback socket between JVM and Python workers.
+> - **Iterator Pandas UDF (Best for ML/SciPy):** Transfers data in columnar **Apache Arrow** batches (`maxRecordsPerBatch` default **`10000`**), eliminating per-row pickling, while letting you load models/dicts **once per partition** before iterating batches.
 
 ---
 
@@ -54,21 +59,26 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 
 | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **`ai_query` Return Type With `failOnError => false`** | Treating output as plain `STRING` or referencing `.result` when `failOnError => false` | Access **`res.response`** and **`res.errorMessage`** on the returned **`STRUCT<response, errorMessage>`** | **`[ERROR]` / `[SILENT BUG]`** — Adding `failOnError => false` changes the return type to **`STRUCT<response, errorMessage>`** (`.result` is a common exam distractor!). |
-| **Unstructured Document Pipeline** | Running `ai_extract` directly on raw PDF binary bytes or passing a string URI to `ai_parse_document` | Chain **`ai_parse_document(content [, options])`** where `content` is `BINARY` bytes (from `READ_FILES(..., format => 'binaryFile')`) or a UC `FILE` reference → downstream `ai_classify()` / `ai_extract()` | **`[ERROR]` / `[SUBOPTIMAL]`** — `ai_parse_document` requires `BINARY` bytes (or a UC `FILE` ref), **not** a string `file_uri`. Returns structured layout/`VARIANT` from PDFs/invoices stored in UC Volumes. |
+| **`ai_query` Return Type With `failOnError => false`** | Treating output as plain `STRING`, referencing `.result`, or ignoring `errorMessage` | Access **`res.response`** and **`res.errorMessage`** on the returned **`STRUCT<response, errorMessage>`**; route `errorMessage IS NOT NULL` to a DLQ | **`[ERROR]`** *(plan-time)* — Referencing `.result` or treating `STRUCT` as `STRING` fails (`.result` is a common exam distractor!). **`[SILENT BUG]`** *(silent `NULL`s)* — Reading `res.response` without filtering `res.errorMessage IS NOT NULL` silently writes `NULL`s for rate-limited/malformed rows! Modern built-in endpoints use `system.ai.*` names alongside `databricks-*`. |
+| **Unstructured Document Pipeline** | Running `ai_extract` directly on raw PDF binary bytes or passing a string URI to `ai_parse_document` | Chain **`ai_parse_document(content [, options])`** where `content` is `BINARY` bytes (from `READ_FILES(..., format => 'binaryFile')`) or a UC `FILE` reference → downstream `ai_classify()` / `ai_extract()` | **`[ERROR]`** *(type mismatch)* — `ai_parse_document` requires `BINARY` bytes (or a UC `FILE` ref), **not** a string `file_uri`. **`[SUBOPTIMAL: Accuracy / Cost]`** — Sending unparsed raw PDF bytes directly into `ai_extract`/`ai_query`. |
 | **Python UDTFs & SQL Table Functions** | Trying to return multiple rows per input row from a scalar UDF | Use `@udtf(returnType=...)` (Python) or `CREATE FUNCTION ... RETURNS TABLE (...)` (SQL) | **`[ERROR]`** — Scalar UDFs must return 1 value per row (1-to-1). Use UDTFs/table functions for 1-to-many expansions. |
 | **Streaming AI Enrichment** | Re-scoring historical rows on every batch job run | Pair Auto Loader (`cloudFiles`) on a UC Volume with a **Streaming Table** calling `ai_parse_document`/`ai_query` | **`[SUBOPTIMAL: Cost]`** — Incremental Streaming Tables invoke AI inference **exactly once** per newly arriving record/document. |
 | **UC Python UDF Determinism** | Expecting Spark to cache/optimize repeated calls to a pure UC Python UDF | Declare **`DETERMINISTIC`** explicitly when output depends solely on input | **`[SUBOPTIMAL: Latency]`** — UC Python UDFs default to **`NOT DETERMINISTIC`**. |
+
+> [!info]- Deep Dive: UC Python UDF Sandbox Sharing vs. `STRICT ISOLATION` & Production `ai_query` DLQ Pattern
+> - **Sandbox Isolation:** Without `STRICT ISOLATION`, UC Python UDFs sharing the same `(owner, session)` reuse a single sandbox process to cut startup latency and RAM. Any write to `/tmp`, mutation of `os.environ`, or cached module global can silently bleed into concurrent calls. Adding **`STRICT ISOLATION`** spawns a clean isolated sandbox per execution context.
+> - **Production `ai_query` DLQ Pattern:** Because batch LLM inference encounters intermittent `429` throttling or schema-invalid JSON outputs, never set `failOnError => true` (default) on millions of rows. Instead: **(1)** materialize the raw `STRUCT<response, errorMessage>` once into a staging Delta table with `failOnError => false`; **(2)** promote rows where `errorMessage IS NULL` to Silver; **(3)** route `errorMessage IS NOT NULL` to a dead-letter queue (DLQ) for targeted retry without paying to re-infer the 99% that succeeded.
 
 ---
 
 > [!note]- Tier 3: Curveballs & Niche Edge Cases
 > | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Why & Key Caveat |
 > | :--- | :--- | :--- | :--- |
-> | **Arrow Batch Memory Tuning** | Pandas UDF worker OOMs on wide columns / large text / embeddings | Lower `spark.sql.execution.arrow.maxRecordsPerBatch` (e.g., `1000` instead of default `10000`) | Large Arrow batches spike Python worker RAM (`[ERROR]` OOM). |
-> | **`ai_query` in PySpark** | Calling SQL AI functions inside a PySpark pipeline | `df.withColumn("res", F.expr("ai_query('endpoint', text, failOnError => false)"))` | Reuses Databricks' native batching & retry engine inside PySpark transforms. |
-> | **Other Built-in AI Functions** | Niche built-in text helpers | `ai_gen(prompt)`, `ai_fix_grammar(text)`, `ai_similarity(a, b)` | Zero-config built-ins; verify region & DBR 15.4 LTS+ support. |
-> | **Serverless Egress Blocks** | UC Python UDF calling an external HTTP API fails on Serverless | Check Serverless Egress Control policies and audit `system.access.outbound_network` (`access_type = 'DENY'`) | See [[01 - System Tables]] — outbound network access from Serverless is governed separately from UC privileges. |
+> | **Arrow Batch Memory Tuning** | Pandas UDF worker OOMs on wide columns / large text / embeddings | Lower `spark.sql.execution.arrow.maxRecordsPerBatch` (e.g., `1000` instead of default `10000`) | **`[ERROR]`** *(OOM)* — Large Arrow batches spike Python worker RAM. |
+> | **Pandas / Arrow Null Coercion** | Integer column containing `None`/`NaN` inside a Pandas UDF returning `INT`/`LONG` | Fill nulls (`.fillna(...)`) or use Pandas nullable dtypes (`Int64`) matching the declared Spark return schema | **`[ERROR]`** *(Arrow cast failure)* / **`[SILENT BUG]`** — Standard NumPy `int64` cannot hold `NaN`, silently upcasting to `float64` or breaking schema validation. |
+> | **`ai_query` in PySpark** | Calling SQL AI functions inside a PySpark pipeline | `df.withColumn("res", F.expr("ai_query('endpoint', text, failOnError => false)"))` | **`[SUBOPTIMAL: Latency]`** if looped in Python instead — `F.expr(...)` reuses Databricks' native batching & retry engine. |
+> | **Other Built-in AI Functions** | Niche built-in text helpers | `ai_gen(prompt)`, `ai_fix_grammar(text)`, `ai_similarity(a, b)` | **`[ERROR]`** if unsupported in region / < DBR 15.4 LTS — Zero-config built-ins; verify availability. |
+> | **Serverless Egress Blocks** | UC Python UDF calling an external HTTP API fails on Serverless | Check Serverless Egress Control policies and audit `system.access.outbound_network` (`access_type = 'DENY'`) | **`[ERROR]`** *(network blocked)* — See [[01 - System Tables]]; outbound egress is governed separately from UC grants. |
 
 ---
 
@@ -92,10 +102,10 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 > STRICT ISOLATION                                     -- default: shared sandbox per owner/session; add if using eval()/exec()/local files/env mutation
 > ENVIRONMENT (
 >   dependencies = '["requests==2.32.3", "/Volumes/prod/ops/wheels/scorer-1.0.0-py3-none-any.whl"]',  -- JSON array: PyPI, UC Volume .whl, or URLs
->   environment_version = '6'                          -- options: 'None' or version string; MUST be >= '6' for SECRETS! Classic requires DBR 18.2+ for non-'None'
+>   environment_version = '6'                          -- options: 'None' or version string; MUST be >= '6' for SECRETS! Classic requires DBR 19+ Standard access mode
 > )
 > SECRETS (
->   prod.sec.scoring_api_key                           -- 3-level Unity Catalog secret name (NOT workspace scope:key!); requires environment_version >= '6'
+>   prod.sec.scoring_api_key                           -- 3-level UC secret (NOT workspace scope:key!); owner needs READ SECRET at CREATE time
 > )
 > AS $$
 > import json
@@ -136,9 +146,10 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 > SELECT
 >   message_id,
 >   ai_query(
->     endpoint => 'databricks-meta-llama-3-1-8b-instruct',  -- built-in system.ai, fine-tuned, or external endpoint
+>     endpoint => 'system.ai.meta-llama-3-3-70b-instruct', -- system.ai.* built-in, fine-tuned, or external endpoint (legacy databricks-* also valid)
 >     request  => CONCAT('Classify sentiment of: ', message_body),
->     responseFormat => '{"type":"json_schema","json_schema":{"name":"sentiment","schema":{"type":"object","properties":{"sentiment":{"type":"string"},"score":{"type":"integer"}},"required":["sentiment","score"]}}}',
+>     modelParameters => named_struct('temperature', 0.0, 'max_tokens', 256),  -- optional determinism/length controls
+>     responseFormat => 'STRUCT<sentiment:STRING, score:INT>', -- concise DDL STRUCT (alternative: '{"type":"json_schema",...}' or '{"type":"json_object"}')
 >     failOnError => false                             -- default: true (aborts whole job on 1 bad row!); false returns STRUCT<response, errorMessage> (NOT .result!)
 >   ) AS ai_result
 > FROM prod.bronze.feedback_messages;
@@ -166,7 +177,7 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 >
 > > [!success]- Reveal Fixes
 > > 1. **`[SUBOPTIMAL: Cost + Latency]`** — Row-by-row JVM ↔ Python pickle serialization AND **Photon fallback** to JVM (paying Photon DBUs without vectorization). **`[ERROR]`** — Crashes if `region` is `None` unless guarded. Fix: use a built-in Spark expression or **UC SQL UDF**.
-> > 2. **`[ERROR]`** — `SECRETS (...)` requires 3-level Unity Catalog secret names (`catalog.schema.secret_name`, fetched via `from databricks.secrets import get`), AND requires **`environment_version = '6'`** (or higher) inside `ENVIRONMENT (...)`. Granting callers `READ VOLUME` or `READ SECRET` is **unnecessary** — they only need `USE CATALOG`, `USE SCHEMA`, and `EXECUTE` on the UDF.
+> > 2. **`[ERROR]`** — `SECRETS (...)` requires 3-level Unity Catalog secret names (`catalog.schema.secret_name`, fetched via `from databricks.secrets import get`), **`environment_version = '6'`** (or higher; **DBR 19+ Standard access mode** on Classic), and **`READ SECRET`** for the **UDF owner** at creation time. Granting *callers* `READ VOLUME` or `READ SECRET` is **unnecessary** — callers only need `USE CATALOG`, `USE SCHEMA`, and `EXECUTE` on the UDF.
 > > 3. **`[SUBOPTIMAL: Memory / Latency]`** — `pickle.load(...)` executes on **every Arrow batch** (50,000+ times!). Fix: switch to an **Iterator Pandas UDF** (`Iterator[pd.Series] -> Iterator[pd.Series]`) so the model loads once per **partition**.
 > > 4. **(1) `[SUBOPTIMAL: Cost + Latency]`** — A live SQL View re-invokes the LLM on every dashboard refresh (materialize once into a Delta table or Streaming Table). **(2) `[ERROR]`** — Default `failOnError => true` aborts the entire query on 1 malformed output/rate limit; pass `failOnError => false` and handle the returned **`STRUCT`** error field.
 > > 5. **`[SILENT BUG]`** — By default, UC Python UDFs with the same owner/session share a reusable isolation sandbox to save memory. Add **`STRICT ISOLATION`** whenever a UDF uses `eval()`/`exec()`, writes local files, or modifies globals/env vars.

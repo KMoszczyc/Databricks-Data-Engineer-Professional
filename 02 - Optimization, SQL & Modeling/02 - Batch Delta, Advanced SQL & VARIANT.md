@@ -10,7 +10,7 @@ tags: [databricks, de-pro, sql, pyspark, delta-lake, variant, merge, windows]
 ## Universal Rules (Memorize First)
 
 1. **Deduplicate `MERGE` Source First:** Multiple source rows matching the same target key throw an error in Delta `MERGE` — deduplicate with `Window` + `row_number() == 1` (or `QUALIFY`) before executing `.merge()`.
-2. **`replaceWhere` vs. Dynamic Partition Overwrite:** `replaceWhere` works on **both** Hive-partitioned and **Liquid Clustered** tables and enforces predicate safety. `partitionOverwriteMode="dynamic"` works on **Hive-partitioned** tables ONLY.
+2. **Modern Selective Overwrites (`REPLACE USING` / `REPLACE ON` vs. `replaceWhere` vs. Dynamic Partition):** Prefer **`INSERT ... REPLACE USING (cols)` / `REPLACE ON (cond)`** (`.option("replaceUsing", ...)` / `.option("replaceOn", ...)`) for dynamic overwrites across **Liquid Clustered, unpartitioned, and partitioned** tables (empty source deletes nothing!). `replaceWhere` enforces predicate bounds on partitioned & Liquid Clustered tables. Legacy `partitionOverwriteMode="dynamic"` works on **Hive-partitioned tables ONLY**.
 3. **`VARIANT` = Fast Semi-Structured Binary, With Hard Limits:** Faster than `STRING` JSON and more flexible than fixed `STRUCT`, with optional Parquet **shredding** — but `VARIANT` **cannot** be used in partitioning, clustering, Z-ORDER, `GROUP BY`, `ORDER BY`, `DISTINCT`, set ops, or direct comparisons without scalar extraction.
 4. **Window Frame Silent Trap:** Adding `ORDER BY` to a window silently sets the default frame to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` — breaking `LAST_VALUE` unless you declare the full frame. Use `QUALIFY` to filter window outputs cleanly.
 5. **Avoid `EXPLODE` + `GROUP BY` and `NOT IN` With `NULL`s:** Transform/filter arrays/maps inline with higher-order functions (`TRANSFORM`, `FILTER`, `AGGREGATE`) instead of exploding, and use `LEFT ANTI JOIN` / `NOT EXISTS` instead of `NOT IN` over nullable subqueries.
@@ -32,13 +32,19 @@ tags: [databricks, de-pro, sql, pyspark, delta-lake, variant, merge, windows]
 
 | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **`VARIANT` Parsing & Extraction** | Malformed JSON or cast mismatch aborting the whole batch | `try_parse_json(str)` instead of `parse_json(str)`; `try_variant_get(v, '$.path', 'TYPE')` or colon syntax `v:path.to.field::DOUBLE` | **`[ERROR]`** (`parse_json` throws on invalid JSON; `variant_get` throws on failed cast). **`[SILENT BUG]`** — JSON `null` inside `VARIANT` ≠ SQL `NULL`! Check `is_variant_null(v)` vs. `v IS NULL`. |
-| **`VARIANT` Hard Limitations** | Partitioning/clustering, `GROUP BY`, `ORDER BY`, `DISTINCT`, `=`, set ops, >16 MiB, or Iceberg v2 | Extract/cast to scalar first (`v:id::BIGINT`) before grouping/joining/clustering; keep payloads ≤ **16 MiB**; use Delta or Iceberg **v3+** | **`[ERROR]`** on all listed operations when applied directly to raw `VARIANT` columns, values > **16 MiB**, or Iceberg **v2** tables. |
+| **`VARIANT` Parsing & Extraction** | Malformed JSON or cast mismatch aborting the whole batch | `try_parse_json(str)` instead of `parse_json(str)`; `try_variant_get(v, '$.path', 'TYPE')` or colon syntax `v:path.to.field?::DOUBLE` | **`[ERROR]`** *(runtime)* — `parse_json` throws on invalid JSON; `variant_get` / strict `::` throws on failed cast. **`[SILENT BUG]`** *(wrong null filter)* — JSON `null` inside `VARIANT` ≠ SQL `NULL`! Check `is_variant_null(v)` vs. `v IS NULL`. |
+| **`VARIANT` Hard Limitations** | Partitioning/clustering, `GROUP BY`, `ORDER BY`, `DISTINCT`, `=`, set ops, >16 MiB, or Iceberg v2 | Extract/cast to scalar first (`v:id::BIGINT`) before grouping/joining/clustering; keep payloads ≤ **16 MiB**; use Delta or Iceberg **v3+** | **`[ERROR]`** *(plan/write)* on all listed operations when applied directly to raw `VARIANT` columns, values > **16 MiB**, or Iceberg **v2** tables. |
 | **Variant Shredding** | Existing tables recreated with `CREATE OR REPLACE TABLE` or altered with `ALTER TABLE` | Explicitly set `'delta.enableVariantShredding' = 'true'` on existing/replaced tables | **`[SUBOPTIMAL: Full Scan]`** — Auto-enabled on brand-new `CREATE TABLE` only (DBR-dependent), **NOT** on `CREATE OR REPLACE TABLE` or `ALTER TABLE`. Shredding extracts common fields into Parquet columns for compression + data skipping. |
-| **Batch `MERGE` Deduplication** | Multiple staging rows share the same merge key | Deduplicate with `Window.partitionBy(key).orderBy(updated_at.desc())` keeping `rn == 1` (or SQL `QUALIFY`) before `.merge()` | **`[ERROR]`** (`DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE`). Guard SCD1 updates with `condition="s.updated_at > t.updated_at"`; use `WHEN NOT MATCHED BY SOURCE THEN DELETE` for full-snapshot syncs. |
-| **Selective Batch Overwrite** | Using `partitionOverwriteMode="dynamic"` on a **Liquid Clustered** table | Use `.option("replaceWhere", "event_date >= '...' AND event_date <= '...'")` with `.mode("overwrite")` | **`[ERROR]` / `[SILENT BUG]`** — `partitionOverwriteMode="dynamic"` works **only** on Hive-partitioned tables. `replaceWhere` works on **both** partitioned & Liquid Clustered tables (`[ERROR]` if DataFrame contains rows outside predicate). |
-| **Window Frame Trap** | `LAST_VALUE(col) OVER (PARTITION BY k ORDER BY ts)` returning the *current* row | Explicitly add `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | **`[SILENT BUG]`** — Adding `ORDER BY` defaults the frame to `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. Use `ROW_NUMBER` (1,2,3) vs. `RANK` (1,1,3) vs. `DENSE_RANK` (1,1,2), and `QUALIFY` to filter. |
-| **Join & `NULL` Semantics** | `WHERE id NOT IN (SELECT id FROM blocked)` returning 0 rows, or `NULL = NULL` failing in `MERGE` | Replace `NOT IN` with `LEFT ANTI JOIN` or `NOT EXISTS`; use `<=>` (`eqNullSafe`) to match `NULL`s; use `LEFT SEMI JOIN` to avoid 1-to-many fan-out | **`[SILENT BUG]`** — Even a single `NULL` in a `NOT IN` subquery makes every comparison `UNKNOWN` → returns **0 rows**. `LEFT SEMI JOIN` returns left rows only once (no duplicate multiplication). |
+| **Batch `MERGE` Deduplication** | Multiple staging rows share the same merge key, or `WHEN NOT MATCHED BY SOURCE` on incremental batch | Deduplicate with `Window.partitionBy(key).orderBy(updated_at.desc())` keeping `rn == 1` (or SQL `QUALIFY`) before `.merge()` | **`[ERROR]`** *(runtime)* — `DELTA_MULTIPLE_SOURCE_ROW_MATCHING_TARGET_ROW_IN_MERGE` on duplicate matches. **`[SILENT BUG]`** *(data loss / stale overwrite)* — Using `WHEN NOT MATCHED BY SOURCE THEN DELETE` on an **incremental delta batch** (not a full snapshot) silently deletes every active row absent from the batch; omitting `s.updated_at > t.updated_at` lets late rows overwrite newer state. |
+| **Selective Batch Overwrite** | `partitionOverwriteMode="dynamic"` on Liquid Clustered, empty `replaceWhere` batch, or `NULL` keys in `REPLACE USING` | **Modern (DBR 16.3+ SQL / 17.2+ all layouts):** `REPLACE USING (cols)` / `REPLACE ON (cond)` (safe on empty DF).<br>**Bounded predicate:** `.option("replaceWhere", "pred")`. | **`[ERROR]`** *(unsupported/conflict)* — `partitionOverwriteMode="dynamic"` fails on unpartitioned & Liquid Clustered tables; `replaceWhere` throws if DF has rows outside `pred`; `replaceUsing`/`replaceOn` cannot combine with `replaceWhere`, `partitionOverwriteMode`, or `overwriteSchema`. **`[SILENT BUG]`** — Default `partitionOverwriteMode="static"` wipes the **whole table**; `dynamic` lets 1 rogue row wipe an entire historical partition; empty DF with `replaceWhere` wipes all rows matching `pred`; `REPLACE USING` treats `NULL != NULL` (use `REPLACE ON` + `<=>` for nullable keys!). |
+| **Window Frame Trap** | `LAST_VALUE(col)` returning *current* row, or running `SUM()` jumping across tied `ORDER BY` timestamps | For last value: add `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.<br>For strict row-by-row running sum: add `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`. | **`[SILENT BUG]`** *(wrong metric)* — Adding `ORDER BY` defaults the frame to **`RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`** (logical peers): breaks `LAST_VALUE` AND sums all tied timestamps together inside `SUM()`. Use `ROW_NUMBER` (1,2,3) vs. `RANK` (1,1,3) vs. `DENSE_RANK` (1,1,2), and `QUALIFY` to filter. |
+| **Join & `NULL` Semantics** | `WHERE id NOT IN (SELECT id FROM blocked)` returning 0 rows, or `NULL = NULL` failing in `MERGE` | Replace `NOT IN` with `LEFT ANTI JOIN` or `NOT EXISTS`; use `<=>` (`eqNullSafe`) to match `NULL`s; use `LEFT SEMI JOIN` to avoid 1-to-many fan-out | **`[SILENT BUG]`** *(0 rows / duplicates)* — Even a single `NULL` in a `NOT IN` subquery makes every comparison `UNKNOWN` → returns **0 rows**. `LEFT SEMI JOIN` returns left rows only once (no duplicate multiplication). |
+
+> [!info]- Deep Dive: `VARIANT` Binary Encoding, Parquet Shredding & The JSON `null` vs. SQL `NULL` Truth Table
+> - **How Variant Shredding Works:** Raw `VARIANT` stores JSON as a compact binary blob (faster than `STRING`, zero schema lock-in). When `'delta.enableVariantShredding' = 'true'`, Delta extracts frequently appearing typed paths into hidden **columnar Parquet sub-columns** — restoring Parquet compression and min/max file skipping while keeping rare or drifting keys inside the binary fallback blob.
+> - **JSON `null` vs. SQL `NULL` Truth Table (Exam Classic):**
+>   - **Missing key** (`'{"a":1}'`, evaluating `v:b`): `v:b IS NULL` → **`TRUE`** · `is_variant_null(v:b)` → **`FALSE`** · `v:b::STRING IS NULL` → **`TRUE`**.
+>   - **Explicit JSON `null`** (`'{"b":null}'`, evaluating `v:b`): `v:b IS NULL` → **`FALSE`** *(it is a non-null `VARIANT` null token!)* · `is_variant_null(v:b)` → **`TRUE`** · `v:b::STRING IS NULL` → **`TRUE`** *(scalar cast converts JSON `null` to SQL `NULL`)*.
 
 ---
 
@@ -53,15 +59,21 @@ tags: [databricks, de-pro, sql, pyspark, delta-lake, variant, merge, windows]
 | **`SHALLOW CLONE` vs. `DEEP CLONE`** | Copying a multi-TB prod table for CI/staging tests (cost), or relying on a shallow clone after source `VACUUM` | **Dev/CI tests:** `SHALLOW CLONE` (zero-copy metadata pointer)<br>**DR / migration:** `DEEP CLONE` (independent data copy) | **`[SUBOPTIMAL: Cost + Latency]`** (using `DEEP CLONE` for ephemeral CI fixtures). **`[ERROR]`** (running `VACUUM` on the source breaks a `SHALLOW CLONE` once referenced files are purged!). |
 | **`VARIANT` Schema Discovery** | Inspecting drifting shapes inside a `VARIANT` column before modeling Silver/Gold | `schema_of_variant(v)` (per row) / `schema_of_variant_agg(v)` (across table); `to_variant_object(struct_or_map)` | Helpful for exploratory profiling and building downstream typed columns or checking shredding candidates. |
 
+> [!info]- Deep Dive: Picking the Right Selective Overwrite (`REPLACE USING` vs. `REPLACE ON` vs. `replaceWhere` vs. Dynamic Partition)
+> - **`REPLACE USING (cols)`:** Liquid Clustered, unpartitioned, & partitioned · Empty source deletes **nothing** · Uses `=` (**`NULL != NULL`**, so nullable keys can duplicate!).
+> - **`REPLACE ON (expr)`:** Same broad layout support · Empty source deletes **nothing** · Custom boolean predicate supports **`<=>` (NULL-safe)** matching.
+> - **`replaceWhere`:** Partitioned & Liquid Clustered · Rejects out-of-range rows (`[ERROR]`) · **Empty source deletes everything matching the predicate (`[SILENT BUG]`)!**
+> - **`partitionOverwriteMode="dynamic"`:** **Hive-partitioned only** · 1 rogue row silently wipes an entire historical partition (`[SILENT BUG]`); omitting it falls back to default `"static"`, wiping the **entire table**.
+
 ---
 
 > [!note]- Tier 3: Curveballs & Niche Edge Cases
 > | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Why & Key Caveat |
 > | :--- | :--- | :--- | :--- |
-> | **`RANGE` vs. `ROWS` Windows** | Rolling 7-day average when dates have gaps | `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW` (logical time window) | `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` counts physical *rows* (wrong when days are missing). `RANGE` requires exactly one numeric/date/timestamp `ORDER BY` key. |
-> | **`MERGE WITH SCHEMA EVOLUTION`** | Upstream adds a new column during a batch `MERGE` | `MERGE WITH SCHEMA EVOLUTION INTO t USING s ...` (or `spark.databricks.delta.schema.autoMerge.enabled=true`) | Automatically adds new source columns to the target Delta table inside the atomic `MERGE` commit without a separate `ALTER TABLE`. |
+> | **`RANGE` vs. `ROWS` Windows** | Rolling 7-day average when dates have gaps | `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND CURRENT ROW` (logical time window) | **`[SILENT BUG]`** — `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW` counts physical *rows* (wrong when days are missing). `RANGE` requires exactly one numeric/date/timestamp `ORDER BY` key. |
+> | **`MERGE WITH SCHEMA EVOLUTION`** | Upstream adds a new column during a batch `MERGE` | `MERGE WITH SCHEMA EVOLUTION INTO t USING s ...` (or `spark.databricks.delta.schema.autoMerge.enabled=true`) | **`[ERROR]`** *(schema mismatch without it; `autoMerge` defaults to `false`)* — Automatically adds new source columns inside the atomic `MERGE` commit without a separate `ALTER TABLE`. |
 > | **Skewed Many-to-Many Joins** | One hot key (e.g., `customer_id = NULL` or `'UNKNOWN'`) stalls 1 task | Filter/isolate `NULL` keys before join, rely on AQE `skewJoin`, or salt the hot key | **`[SUBOPTIMAL: Latency / Spill]`** — AQE splits skewed partitions automatically on single-key joins; filter dummy keys when safe. |
-> | **Serializing `VARIANT` Outward** | Sending `VARIANT` to Kafka/REST sinks | `to_json(variant_col)` | Kafka/HTTP sinks expect `STRING`/`BINARY` payloads rather than internal `VARIANT` representation. |
+> | **Serializing `VARIANT` Outward** | Sending `VARIANT` to Kafka/REST sinks | `to_json(variant_col)` | **`[ERROR]`** *(unsupported sink type)* — Kafka/HTTP sinks expect `STRING`/`BINARY` payloads rather than internal `VARIANT` representation. |
 
 ---
 
@@ -194,27 +206,48 @@ tags: [databricks, de-pro, sql, pyspark, delta-lake, variant, merge, windows]
 > ```
 >
 > ```python
-> # 2. Selective Batch Overwrite: replaceWhere vs. partitionOverwriteMode
-> # Pattern A: replaceWhere — works on BOTH Hive-partitioned AND Liquid Clustered tables
+> # 2. Selective Batch Overwrite: REPLACE USING/ON vs. replaceWhere vs. partitionOverwriteMode
+> # Pattern A (Modern, DBR 17.2+ all layouts): replaceUsing / replaceOn (empty DF deletes NOTHING!)
 > (
 >     backfill_df.write
->     .format("delta")
->     .mode("overwrite")                                              # options: append|overwrite|errorifexists|ignore
->     .option("replaceWhere", "event_date >= '2026-12-01' AND event_date <= '2026-12-07'")  # [ERROR] if DataFrame has rows outside predicate
+>     .mode("overwrite")
+>     .option("replaceUsing", "event_date, region")                   # standard '=' match (NULL != NULL); mutually exclusive w/ replaceWhere & overwriteSchema
+>     .saveAsTable("prod.silver.daily_sales")
+> )
+> (
+>     backfill_df.alias("s").write
+>     .mode("overwrite")
+>     .option("targetAlias", "t")
+>     .option("replaceOn", "s.event_date <=> t.event_date")           # NULL-safe match using '<=>'
 >     .saveAsTable("prod.silver.daily_sales")
 > )
 >
-> # Pattern B: dynamic partition overwrite — Hive-partitioned tables ONLY (NOT Liquid Clustered!)
+> # Pattern B: replaceWhere — works on BOTH Hive-partitioned AND Liquid Clustered tables
+> # WARNING: throws [ERROR] if DF has rows outside predicate; [SILENT BUG] empty DF wipes ALL rows matching predicate!
+> (
+>     backfill_df.write
+>     .format("delta")
+>     .mode("overwrite")                                              # options: append|overwrite|errorifexists|ignore (autoMerge default: false)
+>     .option("replaceWhere", "event_date >= '2026-12-01' AND event_date <= '2026-12-07'")
+>     .saveAsTable("prod.silver.daily_sales")
+> )
+>
+> # Pattern C (Legacy): dynamic partition overwrite — Hive-partitioned tables ONLY (NOT Liquid Clustered!)
 > (
 >     backfill_df.write
 >     .format("delta")
 >     .mode("overwrite")
->     .option("partitionOverwriteMode", "dynamic")                    # default: static (overwrites entire table!); options: static|dynamic
+>     .option("partitionOverwriteMode", "dynamic")                    # default: static (overwrites entire table!); 1 rogue row wipes its partition
 >     .saveAsTable("prod.silver.partitioned_sales")
 > )
 > ```
 >
 > ```sql
+> -- SQL Dynamic Data Overwrite (DBR 16.3+; works on partitioned, unpartitioned & Liquid Clustered tables)
+> INSERT INTO prod.silver.daily_sales
+> REPLACE USING (event_date, region)
+> SELECT * FROM staging_daily_sales;
+>
 > -- 3. Time-travel read, rollback & Delta clones
 > SELECT * FROM prod.silver.accounts VERSION AS OF 10;                -- alternative: TIMESTAMP AS OF '2026-12-01 00:00:00'
 > RESTORE TABLE prod.silver.accounts TO VERSION AS OF 10;             -- creates a new commit restoring snapshot v10 ([ERROR] if VACUUM purged v10)

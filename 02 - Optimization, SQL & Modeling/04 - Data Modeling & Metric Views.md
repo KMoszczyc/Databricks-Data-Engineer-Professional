@@ -34,10 +34,15 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 | :--- | :--- | :--- | :--- |
 | **Metric View Query Syntax** | Running `SELECT * FROM sales_mv` or omitting `MEASURE()` | Explicitly list dimensions and wrap every measure in **`MEASURE(metric_name)`** | **`[ERROR]`** — `SELECT *` and bare measure references are forbidden when querying UC Metric Views. |
 | **Metric View Measure Expressions** | Referencing a derived field by name inside a `measure` (including `FILTER (WHERE ...)`) | Inline the underlying source column expression directly inside the measure YAML | **`[ERROR]`** — Measure expressions cannot reference derived fields by name. |
-| **Metric View Join Restrictions** | Source/dim tables contain `ARRAY`/`MAP` along join path, or underscore cardinality keywords | Flatten `ARRAY`/`MAP` before joining; write cardinality with **spaces** (`MANY TO ONE`, `ONE TO MANY`); set `rely.at_most_one_match: true` when guaranteed | **`[ERROR]`** on `ARRAY`/`MAP` columns in join paths or underscore cardinality syntax (`MANY_TO_ONE`). `rely.at_most_one_match` lets optimizer prune unnecessary dedup/join work. |
-| **Metric View Materialization & ABAC** | Enabling `materialization` over masked/ABAC source tables, or attaching ABAC directly to a Metric View | Remove `materialization` if base tables carry masks/ABAC; always attach ABAC policies to **underlying source tables** | **`[ERROR]`** — Materializing a Metric View fails if any source table uses row filters, column masks, or ABAC. ABAC cannot target a Metric View object directly. **Permissions nuance:** Callers need `SELECT` on the Metric View only (base-table access uses **owner's** privileges, while base-table row filters/masks/ABAC evaluate against the **querying user**!). |
+| **Metric View Join Restrictions** | Source/dim tables contain `ARRAY`/`MAP` along join path, invalid `cardinality` YAML, or unverified `rely` | Flatten `ARRAY`/`MAP` before joining; use `cardinality: many_to_one` *(default)* or `one_to_many` with `on:` or `using:`; set `rely: at_most_one_match: true` only when uniqueness is guaranteed | **`[ERROR]`** *(plan/YAML validation)* — `ARRAY`/`MAP` columns in join paths or invalid `cardinality` strings fail (joins execute as **`LEFT OUTER JOIN`** by default). **`[SILENT BUG]`** *(fan-out / wrong totals)* — `rely: at_most_one_match: true` is **not validated at runtime**; duplicate dimension keys silently distort totals! |
+| **Metric View Materialization & ABAC** | Enabling `materialization` over masked/ABAC source tables, or attaching ABAC directly to a Metric View | Remove `materialization` if base tables carry masks/ABAC; always attach ABAC policies to **underlying source tables** | **`[ERROR]`** *(DDL/refresh failure)* — Materializing a Metric View fails if any source table uses row filters, column masks, or ABAC. ABAC cannot target a Metric View object directly. **Permissions nuance:** Callers need `SELECT` on the Metric View only (base-table access uses **owner's** privileges, while base-table row filters/masks/ABAC evaluate against the **querying user**!). |
 | **Star Schema Layout & Compaction** | Partitioning a 200 GB fact table by high-cardinality `customer_id` or `hour` | Use **Liquid Clustering** (`CLUSTER BY (order_date, customer_id)`) + Predictive Optimization compaction | **`[SUBOPTIMAL: Tiny Files / Full Scan]`** — High-cardinality partitioning creates millions of small files and metadata bottlenecks. |
-| **Fan-Out / Double-Counting** | Joining 1-to-many fact-to-line-item tables *before* summing order-level totals | Aggregate to each table's grain before joining, or define measures at exact grain in a Star Schema / Metric View | **`[SILENT BUG]`** — Multiplicative join fan-out silently inflates `SUM(order_total)` and `COUNT(*)`! |
+| **Fan-Out / Double-Counting** | Joining 1-to-many fact-to-line-item tables *before* summing order-level totals | Aggregate to each table's grain before joining, or define measures at exact grain in a Star Schema / Metric View | **`[SILENT BUG]`** *(inflated KPIs)* — Multiplicative join fan-out silently inflates `SUM(order_total)` and `COUNT(*)`! |
+
+> [!info]- Deep Dive: Metric View Dual-Identity Security & Why ABAC/Masks Block Materialization
+> - **Dual-Identity Evaluation (Unmaterialized):** When an analyst queries an unmaterialized Metric View, Databricks uses a split identity model: **object-level `SELECT`** on base tables executes under the **Metric View owner's** privileges (analysts only need `SELECT` on the Metric View), while any **Row Filters, Column Masks, or ABAC policies** on base tables execute dynamically against the **querying analyst's** identity.
+> - **Why Materialization Rejects Policies:** Enabling `materialization:` instructs Lakeflow Pipelines to pre-compute shared physical Materialized Views under a single pipeline identity. Allowing that over masked/filtered source tables would bake *one principal's* visibility into shared Parquet files — so Unity Catalog strictly throws **`[ERROR]`**.
+> - **Aggregate-Aware Query Rewriting (`mode: relaxed`):** When a dashboard queries `GROUP BY order_year`, Databricks transparently routes it to a finer materialized view grouped by `(order_year, market_segment)` and rolls up the pre-computed sums — avoiding full scans of the base fact table.
 
 ---
 
@@ -45,11 +50,16 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 
 | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **Declarative PK / FK (`NOT ENFORCED` + `RELY`)** | Assuming UC `PRIMARY KEY` blocks duplicate inserts, or adding `RELY` on dirty keys | Validate uniqueness in ETL/expectations **before** declaring `PRIMARY KEY (...) NOT ENFORCED RELY` | **`[SILENT BUG]`** — UC PK/FK constraints are **informational only** (never enforced on writes!). Adding **`RELY`** when duplicates actually exist causes wrong optimizer join-elimination results. |
+| **Declarative PK / FK (`NOT ENFORCED` + `RELY`)** | Assuming UC `PRIMARY KEY` blocks duplicate inserts, or adding `RELY` on dirty keys | Validate uniqueness in ETL/expectations **before** declaring `PRIMARY KEY (...) NOT ENFORCED RELY` (default when omitted: `NORELY`) | **`[SILENT BUG]`** *(corrupt totals)* — UC PK/FK constraints are **informational only** (never enforced on writes!). Default `NORELY` skips join elimination; adding **`RELY`** when duplicates actually exist causes silent wrong optimizer join-elimination results. |
 | **Metric View `materialization` Engine** | Manually maintaining duplicate Gold MV tables alongside a Metric View | Configure top-level `materialization:` (`schedule`, `mode`, `materialized_views`) inside the Metric View YAML | **`[SUBOPTIMAL: Ops]`** — Automated Lakeflow pipelines refresh the underlying MVs and rewrite SQL queries transparently via **aggregate-aware query rewriting**. |
 | **Surrogate Keys (`IDENTITY`)** | Using `IDENTITY` columns on Materialized Views or `AUTO CDC FROM SNAPSHOT` targets | Use `GENERATED ALWAYS/BY DEFAULT AS IDENTITY` on **Delta / Streaming Tables** only | **`[SILENT BUG]`** on MVs (keys may recompute on refresh). **`[ERROR]`** on `AUTO CDC FROM SNAPSHOT` targets. See [[01 - Lakeflow Declarative Pipelines]]. |
-| **SCD Type 2 Point-in-Time Join** | Joining historical facts to an SCD2 dimension without temporal filter | Filter `f.order_ts >= d.__START_AT AND (f.order_ts < d.__END_AT OR d.__END_AT IS NULL)` | **`[SILENT BUG]`** — Joining solely on `customer_id` multiplies every fact row by all historical dimension versions! |
+| **SCD Type 2 Point-in-Time Join** | Joining facts to SCD2 dim without temporal filter, using `BETWEEN`, or `INNER JOIN` on late facts | `LEFT JOIN` + half-open predicate: `f.order_ts >= d.__START_AT AND (f.order_ts < d.__END_AT OR d.__END_AT IS NULL)` | **`[SILENT BUG]`** *(duplicated or dropped facts)* — Omitting temporal bounds multiplies facts across all versions; **`BETWEEN`** double-matches exact boundary timestamps **and** drops active rows (`__END_AT IS NULL`); **`INNER JOIN`** drops late facts predating the earliest `__START_AT`. |
 | **Balanced File Sizes / Compaction** | Giant files slowing Silver merges vs. tiny files slowing Gold BI | `'delta.tuneFileSizesForRewrites' = 'true'` for merge-heavy Silver tables; `OPTIMIZE` / PO for Gold serving tables | **`[SUBOPTIMAL: Write Amp / Latency]`** — Keep file sizes aligned to workload read vs. rewrite pattern. See [[01 - Delta Optimization, Caching & Query Profile]]. |
+
+> [!info]- Deep Dive: How Dirty Keys + `NOT ENFORCED RELY` Produce Contradictory Dashboard Totals
+> Suppose `dim_customer` accidentally contains two rows for `customer_key = 'C42'`, and `PRIMARY KEY (customer_key) NOT ENFORCED RELY` (or Metric View `rely: at_most_one_match: true`) is declared:
+> - **Query A (`SELECT SUM(f.amount) FROM fact_orders f LEFT JOIN dim_customer d ON f.customer_key = d.customer_key`):** No column from `d` is selected, so Catalyst trusts `RELY` and **eliminates the join entirely** — returning the true headline revenue (e.g., `$1,000`).
+> - **Query B (`... GROUP BY d.market_segment`):** Because `d.market_segment` is selected, Catalyst must execute the physical join, multiplying `C42`'s orders by 2 — so the segment breakdown sums to **`$1,080`**! Always enforce uniqueness via expectations or `MERGE` dedup *before* setting `RELY`.
 
 ---
 
@@ -58,8 +68,8 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 > | :--- | :--- | :--- | :--- |
 > | **YAML v1.1 Comment Stripping** | Writing `# inline comments` inside a v1.1 Metric View YAML definition | Store documentation in explicit YAML **`comment:`** properties | **`[SILENT BUG]`** (lost docs) — Single-line `#` comments are stripped on save in Metric View spec v1.1. |
 > | **Relationship Join Predicates** | Putting a measure, aggregate, window function, or generator inside a join condition | Keep relationship join conditions as simple scalar equality predicates | **`[ERROR]`** — Aggregates, windows, measures, and generators are disallowed in relationship joins. |
-> | **Star vs. Snowflake Schema** | Normalizing dimensions deeply vs. flat star schema | **Star schema** minimizes join hops/shuffles (ideal for Broadcast + DFP); **Snowflake** avoids dim duplication and can be exposed cleanly through multi-hop Metric View `joins` | Trade-off: fewer joins/lower latency (Star) vs. lower dim redundancy (Snowflake). |
-> | **Iceberg Open Access** | External engines (Snowflake/Trino/Spark) reading modeled tables | Use managed Iceberg + Liquid Clustering + grant `EXTERNAL USE SCHEMA` | See [[01 - Access Control & Permission Inheritance]] — views require base-table `SELECT` from external engines. |
+> | **Star vs. Snowflake Schema** | Normalizing dimensions deeply vs. flat star schema | **Star schema** minimizes join hops/shuffles (ideal for Broadcast + DFP); **Snowflake** avoids dim duplication and can be exposed cleanly through multi-hop Metric View `joins` | **`[SUBOPTIMAL: Shuffle / Redundancy]`** — Trade-off: fewer joins/lower latency (Star) vs. lower dim redundancy (Snowflake). |
+> | **Iceberg Open Access** | External engines (Snowflake/Trino/Spark) reading modeled tables | Use managed Iceberg + Liquid Clustering + grant `EXTERNAL USE SCHEMA` | **`[ERROR]`** *(permission denied)* — See [[01 - Access Control & Permission Inheritance]]; external engines require `EXTERNAL USE SCHEMA` and base-table `SELECT` for views. |
 
 ---
 
@@ -77,9 +87,10 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 > joins:
 >   - name: customer
 >     source: prod.gold.dim_customer
->     on: source.customer_id = customer.customer_id
+>     on: source.customer_id = customer.customer_id      # alternative: using: [customer_id]; default join type: LEFT OUTER JOIN
+>     cardinality: many_to_one                         # default: many_to_one; options: many_to_one | one_to_many
 >     rely:
->       at_most_one_match: true                      # optimizer hint: guarantees many-to-one (do NOT set if duplicates exist!)
+>       at_most_one_match: true                        # NOT validated at runtime! guarantees no fan-out ([SILENT BUG] if duplicates exist)
 >   - name: nation
 >     source: prod.gold.dim_nation
 >     on: customer.nation_id = nation.nation_id
@@ -104,14 +115,20 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 >     every: 6 hours
 >   mode: relaxed                                    # allows aggregate-aware rewrite using latest scheduled MV snapshot
 >   materialized_views:
+>     - name: baseline_flat
+>       type: unaggregated                             # full pre-joined base layer accelerating ad-hoc slice queries
 >     - name: sales_baseline_agg
 >       type: aggregated
->       dimensions:
+>       dimensions:                                    # materialization block uses `dimensions:` (matches top-level `fields:`)
 >         - order_year
 >         - market_segment
 >       measures:
 >         - net_revenue
 >         - order_count
+>       cluster_by:
+>         cols:
+>           - order_year
+>           - market_segment
 > $$;
 >
 > -- 2. Valid query: explicit dimensions + MEASURE(...) wrapper (SELECT * throws [ERROR]!)
@@ -133,7 +150,7 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 >   market_segment STRING,
 >   __START_AT TIMESTAMP,
 >   __END_AT TIMESTAMP,
->   CONSTRAINT pk_dim_customer PRIMARY KEY (customer_key) NOT ENFORCED RELY  -- UC does NOT enforce writes; ONLY add RELY if ETL guarantees uniqueness!
+>   CONSTRAINT pk_dim_customer PRIMARY KEY (customer_key) NOT ENFORCED RELY  -- NOT ENFORCED mandatory in UC; default is NORELY (no join elim.)!
 > )
 > USING DELTA
 > CLUSTER BY (customer_key);                       -- max 4 cols; aligns physical layout to join/filter pattern
