@@ -21,33 +21,33 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 
 ## Tier 1: Must Know
 
-| Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Why & Key Caveat |
+| Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **ST vs. MV** | Choosing **Streaming Table (ST)** vs. **Materialized View (MV)** | **ST:** Kafka, Auto Loader, append-only ingestion, or sources where old data is deleted/archived.<br>**MV:** Aggregations, mutable dimension joins needing full historical accuracy, or batch sources. | MVs must tolerate full-recompute semantics — never point an MV at non-replayable sources (Kafka, Auto Loader, or retention-pruned tables). You cannot convert an ST to an MV in place (drop or rename it). |
-| **ST vs. MV** | Time Travel on a Materialized View | Run `VERSION AS OF` / `TIMESTAMP AS OF` on **Streaming Tables** only. | Delta Lake time-travel queries are supported on Streaming Tables, **not** on Materialized Views. |
-| **Pipeline Code Rules** | Calling Spark actions (`collect`, `count`, `save`, `start`) or `pivot()` inside dataset functions | Return an unexecuted lazy DataFrame; replace `pivot()` with conditional aggregation (`CASE WHEN` / `F.when`). | Dataset code runs multiple times during planning; actions break execution, and `pivot()` is unsupported because it requires eager data loading to infer output columns. |
-| **Flows & Backfills** | `UNION`ing multiple streaming sources into one ST, or re-running a one-time backfill | Declare an empty ST, then attach separate `@dp.append_flow` / `CREATE FLOW ... INSERT INTO` blocks.<br>One-time backfill: `@dp.append_flow(..., once=True)` / `INSERT INTO ONCE`. | Datasets can only be defined once across all pipelines, except STs fed by multiple append flows. Separate flows let you onboard new sources without a full refresh; `once=True` flows re-run **only** on a Full Refresh. Renaming a flow resets its checkpoint. |
-| **Expectations** | Wrong decorator order, unsupported targets, or quarantining bad rows | Place `@dp.expect*` **below** `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view`.<br>For standard `AUTO CDC`, declare constraints on the **target streaming table** (`CREATE OR REFRESH STREAMING TABLE` / `dp.create_streaming_table(..., expect_all_or_drop=...)`).<br>Quarantine via a shared `@dp.temporary_view` tagging `is_quarantined` and splitting into two downstream tables. | Default expectation (no violation action) retains the row and logs metrics; `DROP ROW` drops; `FAIL UPDATE` halts. **Nuance:** Standard stream-based **`AUTO CDC` target streaming tables DO support expectations** (on the table DDL/definition, never on the flow itself). Expectations are **NOT** supported on **`AUTO CDC FROM SNAPSHOT`**, **`REPLACE WHERE` flows**, or **sinks**. |
-| **`AUTO CDC` (SCD 1 & 2)** | Missing `__START_AT`/`__END_AT`, `TRUNCATE` on SCD 2, or dirty CDF input | Include `__START_AT` and `__END_AT` whenever defining an explicit SCD 2 target schema.<br>Filter `_change_type != 'update_preimage'` before feeding Delta CDF into `AUTO CDC`.<br>Use `TRACK HISTORY ON (...)` (or `track_history_except_column_list`) to limit which columns trigger new SCD 2 versions. | `AUTO CDC` requires Serverless or Pro/Advanced edition (not in open-source SDP). `APPLY AS TRUNCATE WHEN` works for **SCD Type 1 only**. Use `AUTO CDC FROM SNAPSHOT` when no CDC feed exists. Default `spark.readStream.table(...)` on an `AUTO CDC` target fails on `UPDATE`/`DELETE` commits — set `skipChangeCommits=True` or read with an MV. |
-| **Full Refresh** | Accidental Full Refresh wiping historical ST data or breaking downstream STs | Protect irreplaceable/manually-edited STs with `TBLPROPERTIES (pipelines.reset.allowed = false)`. | Full Refresh wipes ST data and resets checkpoints — data is **lost** if the source no longer retains full history (e.g., expired Kafka/CDC). Refreshing an upstream ST fails dependent downstream STs unless they are also refreshed (or `skipChangeCommits` is set); downstream MVs must also refresh. `reset.allowed = false` blocks resets while keeping incremental writes running. |
-| **MV Incremental Refresh** | MV silently falls back to expensive **Full Recompute** | Run on **Serverless** compute and enable **Row Tracking** + **Deletion Vectors** on source tables.<br>Inspect `event_type = 'planning_information'` for fallback reasons; fix `TOO_MANY_FILE_ACTIONS` by refreshing more often or writing larger files. | Incremental refresh works **only on Serverless** (classic always recomputes). Refresh runs as pipeline `run_as` identity. Supported sources: Delta, MV, ST (`AUTO CDC`), UC managed Iceberg v2/v3 (not foreign Iceberg). Always falls back to full recompute for: `WITH RECURSIVE`, reading a view with expectations, or an MV with a `DROP` expectation plus `NOT NULL` columns. |
-| **Execution Modes** | Confusing **Triggered vs. Continuous** with **ST vs. MV**, or **Dev vs. Prod** | **Triggered:** 10m/hourly/daily freshness (lower cost; stops when done).<br>**Continuous:** 10s to a few minutes latency (always running; supports Serverless stream pipelining and target freshness).<br>**Prod (`development: false`):** enables auto-retries & prod validations. | Pipeline mode is **independent** of table type — both STs and MVs run in either mode. Standalone MVs/STs always run Triggered. For new continuous workloads, Databricks prefers a **continuous Lakeflow Job** over the legacy built-in continuous setting. |
-| **Managed Iceberg** | Using Hive partitioning, `AUTO CDC`, or Delta CDF on `format="iceberg"` pipeline tables | Define `cluster_by` (Liquid Clustering) and use native Iceberg v3 change tracking instead of `'delta.enableChangeDataFeed' = 'true'`. | Managed Iceberg tables in pipelines do **not** support Hive-style `partition_cols` or `AUTO CDC` flows. |
+| **ST vs. MV** | Choosing **Streaming Table (ST)** vs. **Materialized View (MV)** | **ST:** Kafka, Auto Loader, append-only ingestion, or sources where old data is deleted/archived.<br>**MV:** Aggregations, mutable dimension joins needing full historical accuracy, or batch sources. | **`[ERROR]` / `[SILENT BUG]`** — MVs must tolerate full-recompute semantics; never point an MV at non-replayable sources (Kafka, Auto Loader, or retention-pruned tables). You cannot convert an ST to an MV in place (drop or rename it). |
+| **ST vs. MV** | Time Travel on a Materialized View | Run `VERSION AS OF` / `TIMESTAMP AS OF` on **Streaming Tables** only. | **`[ERROR]`** — Delta Lake time-travel queries are supported on Streaming Tables, **not** on Materialized Views. |
+| **Pipeline Code Rules** | Calling Spark actions (`collect`, `count`, `save`, `start`) or `pivot()` inside dataset functions | Return an unexecuted lazy DataFrame; replace `pivot()` with conditional aggregation (`CASE WHEN` / `F.when`). | **`[ERROR]`** — Dataset code runs multiple times during planning; actions break execution, and `pivot()` is unsupported because it requires eager data loading to infer output columns. |
+| **Flows & Backfills** | `UNION`ing multiple streaming sources into one ST, or re-running a one-time backfill | Declare an empty ST, then attach separate `@dp.append_flow` / `CREATE FLOW ... INSERT INTO` blocks.<br>One-time backfill: `@dp.append_flow(..., once=True)` / `INSERT INTO ONCE`. | **`[SUBOPTIMAL: Recompute]` / `[SILENT BUG]`** — Datasets can only be defined once across all pipelines, except STs fed by multiple append flows. Separate flows let you onboard new sources without a full refresh; `once=True` flows re-run **only** on a Full Refresh. Renaming a flow resets its checkpoint. |
+| **Expectations** | Wrong decorator order, unsupported targets, or quarantining bad rows | Place `@dp.expect*` **below** `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view`.<br>For standard `AUTO CDC`, declare constraints on the **target streaming table** (`CREATE OR REFRESH STREAMING TABLE` / `dp.create_streaming_table(..., expect_all_or_drop=...)`).<br>Quarantine via a shared `@dp.temporary_view` tagging `is_quarantined` and splitting into two downstream tables. | **`[ERROR]`** — Default expectation (no violation action) retains the row and logs metrics; `DROP ROW` drops; `FAIL UPDATE` halts. **Nuance:** Standard stream-based **`AUTO CDC` target streaming tables DO support expectations** (on the table DDL/definition, never on the flow itself). Expectations are **NOT** supported on **`AUTO CDC FROM SNAPSHOT`**, **`REPLACE WHERE` flows**, or **sinks**. |
+| **`AUTO CDC` (SCD 1 & 2)** | Missing `__START_AT`/`__END_AT`, `TRUNCATE` on SCD 2, or dirty CDF input | Include `__START_AT` and `__END_AT` whenever defining an explicit SCD 2 target schema.<br>Filter `_change_type != 'update_preimage'` before feeding Delta CDF into `AUTO CDC`.<br>Use `TRACK HISTORY ON (...)` (or `track_history_except_column_list`) to limit which columns trigger new SCD 2 versions. | **`[ERROR]` / `[SILENT BUG]`** — `AUTO CDC` requires Serverless or Pro/Advanced edition (not in open-source SDP). `APPLY AS TRUNCATE WHEN` works for **SCD Type 1 only**. Use `AUTO CDC FROM SNAPSHOT` when no CDC feed exists. Default `spark.readStream.table(...)` on an `AUTO CDC` target fails on `UPDATE`/`DELETE` commits — set `skipChangeCommits=True` or read with an MV. |
+| **Full Refresh** | Accidental Full Refresh wiping historical ST data or breaking downstream STs | Protect irreplaceable/manually-edited STs with `TBLPROPERTIES (pipelines.reset.allowed = false)`. | **`[SILENT BUG]` / Data Loss** — Full Refresh wipes ST data and resets checkpoints — data is **lost** if the source no longer retains full history (e.g., expired Kafka/CDC). Refreshing an upstream ST fails dependent downstream STs unless they are also refreshed (or `skipChangeCommits` is set); downstream MVs must also refresh. `reset.allowed = false` blocks resets while keeping incremental writes running. |
+| **MV Incremental Refresh** | MV silently falls back to expensive **Full Recompute** | Run on **Serverless** compute and enable **Row Tracking** + **Deletion Vectors** on source tables.<br>Inspect `event_type = 'planning_information'` for fallback reasons; fix `TOO_MANY_FILE_ACTIONS` by refreshing more often or writing larger files. | **`[SUBOPTIMAL: Cost / Latency]`** — Incremental refresh works **only on Serverless** (classic always recomputes). Refresh runs as pipeline `run_as` identity. Supported sources: Delta, MV, ST (`AUTO CDC`), UC managed Iceberg v2/v3 (not foreign Iceberg). Always falls back to full recompute for: `WITH RECURSIVE`, reading a view with expectations, or an MV with a `DROP` expectation plus `NOT NULL` columns. |
+| **Execution Modes** | Confusing **Triggered vs. Continuous** with **ST vs. MV**, or **Dev vs. Prod** | **Triggered:** 10m/hourly/daily freshness (lower cost; stops when done).<br>**Continuous:** 10s to a few minutes latency (always running; supports Serverless stream pipelining and target freshness).<br>**Prod (`development: false`):** enables auto-retries & prod validations. | **`[SUBOPTIMAL: Cost]`** — Pipeline mode is **independent** of table type — both STs and MVs run in either mode. Standalone MVs/STs always run Triggered. For new continuous workloads, Databricks prefers a **continuous Lakeflow Job** over the legacy built-in continuous setting. |
+| **Managed Iceberg** | Using Hive partitioning, `AUTO CDC`, or Delta CDF on `format="iceberg"` pipeline tables | Define `cluster_by` (Liquid Clustering) and use native Iceberg v3 change tracking instead of `'delta.enableChangeDataFeed' = 'true'`. | **`[ERROR]`** — Managed Iceberg tables in pipelines do **not** support Hive-style `partition_cols` or `AUTO CDC` flows. |
 
 ---
 
 ## Tier 2: Should Know
 
-| Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Why & Key Caveat |
+| Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **Sinks** | Trying to use sinks in SQL, with batch queries, with `AUTO CDC`, or expecting Full Refresh cleanup | Define sinks in **Python only** (`create_sink`, `foreach_batch_sink`, `foreach_sink`) and feed them via `@dp.append_flow` or `@dp.update_flow`. | Sinks reject SQL, batch queries, `create_auto_cdc_flow`, and expectations; `update_flow` does not support Delta table sinks. **Full Refresh does NOT delete previously written sink data**. |
-| **`foreach_batch_sink`** | Silent skipped/duplicate writes after a Full Refresh | Handle `batch_id == 0` explicitly (e.g., rotate `txnAppId` on Delta writes or make writes idempotent). | A `batch_id` of `0` signals either initial stream start or the start of a **Full Refresh**, resetting the counter. |
-| **Late-Arriving Deletes** | Late CDC delete arrives past default tombstone window | Raise `pipelines.cdc.tombstoneGCThresholdInSeconds` (e.g., above `129600` for a 36-hour lag). | Default tombstone retention is **24 hours (`86400` seconds)** — raising it ensures late deletes are applied accurately. |
-| **Event Log** | Other users cannot query the event log, or deleting it breaks the pipeline | Query across all workspace pipelines via the **`pipeline_events`** system table.<br>For a single pipeline, query `SELECT * FROM event_log('pipeline_id')` or explicitly **publish** the event log to UC in pipeline settings. | Default UC event logs are hidden tables (`event_log_{pipeline_id}`) readable **only by the run-as user**. **Never delete** a published event log or its catalog/schema — future updates can fail. Delivery is best-effort. See [[02 - Lakehouse Alerts & Event Logs]]. |
-| **Schema & Stateful Evolution** | Non-backward-compatible changes fail an ST update | Enable column mapping (`delta.columnMapping.mode = 'name'`) early; to avoid Full Refresh, add a new column/flow or new ST + union via a view. | Column renames (without column mapping), type narrowing (`BIGINT` → `INT`), incompatible type changes (`STRING` → `INT`), hard column drops, and changing agg/join/dedup keys all force a **Full Refresh**. |
-| **Metaprogramming** | Defining `@dp.materialized_view` or `@dp.table` inside a Python `for` loop | Wrap the `@dp.*` decorator inside a factory function (`def register_mv(region): ...`) called from the loop. | Classic Python late-binding closure trap — without a wrapper function, every generated table binds to the **last** loop value. |
-| **Backfilling `AUTO CDC`** | Combining initial snapshot hydration with an ongoing `AUTO CDC` feed | Attach an `AUTO CDC FROM SNAPSHOT` (`once=True` / `ONCE`) flow alongside ongoing `AUTO CDC` flows on the same target. | Supported for **SCD Type 1 only** (not SCD Type 2 or bitemporal), requires **Triggered** mode, identical key names/casing, matching sequence/version data types, no snapshot expectations, and no `IGNORE NULL UPDATES`. |
-| **Layout & Trigger Tuning** | Mixing Z-ORDER or setting pipeline-wide `pipelines.trigger.interval` across mixed flows | Use `CLUSTER BY (...)` or `CLUSTER BY AUTO` (`cluster_by_auto=True`).<br>Set `pipelines.trigger.interval` per table rather than pipeline-wide. | Liquid Clustering replaces Z-ORDER. Default trigger intervals vary by flow type: **4s** streaming, **1m** complete Delta, **10m** complete non-Delta, **5m** real-time. |
+| **Sinks** | Trying to use sinks in SQL, with batch queries, with `AUTO CDC`, or expecting Full Refresh cleanup | Define sinks in **Python only** (`create_sink`, `foreach_batch_sink`, `foreach_sink`) and feed them via `@dp.append_flow` or `@dp.update_flow`. | **`[ERROR]` / `[SILENT BUG]`** — Sinks reject SQL, batch queries, `create_auto_cdc_flow`, and expectations; `update_flow` does not support Delta table sinks. **Full Refresh does NOT delete previously written sink data**. |
+| **`foreach_batch_sink`** | Silent skipped/duplicate writes after a Full Refresh | Handle `batch_id == 0` explicitly (e.g., rotate `txnAppId` on Delta writes or make writes idempotent). | **`[SILENT BUG]`** — A `batch_id` of `0` signals either initial stream start or the start of a **Full Refresh**, resetting the counter. |
+| **Late-Arriving Deletes** | Late CDC delete arrives past default tombstone window | Raise `pipelines.cdc.tombstoneGCThresholdInSeconds` (e.g., above `129600` for a 36-hour lag). | **`[SILENT BUG]`** — Default tombstone retention is **24 hours (`86400` seconds)** — raising it ensures late deletes are applied accurately. |
+| **Event Log** | Other users cannot query the event log, or deleting it breaks the pipeline | Query across all workspace pipelines via the **`pipeline_events`** system table.<br>For a single pipeline, query `SELECT * FROM event_log('pipeline_id')` or explicitly **publish** the event log to UC in pipeline settings. | **`[ERROR]`** — Default UC event logs are hidden tables (`event_log_{pipeline_id}`) readable **only by the run-as user**. **Never delete** a published event log or its catalog/schema — future updates can fail. Delivery is best-effort. See [[02 - Lakehouse Alerts & Event Logs]]. |
+| **Schema & Stateful Evolution** | Non-backward-compatible changes fail an ST update | Enable column mapping (`delta.columnMapping.mode = 'name'`) early; to avoid Full Refresh, add a new column/flow or new ST + union via a view. | **`[ERROR]` / `[SUBOPTIMAL: Recompute]`** — Column renames (without column mapping), type narrowing (`BIGINT` → `INT`), incompatible type changes (`STRING` → `INT`), hard column drops, and changing agg/join/dedup keys all force a **Full Refresh**. |
+| **Metaprogramming** | Defining `@dp.materialized_view` or `@dp.table` inside a Python `for` loop | Wrap the `@dp.*` decorator inside a factory function (`def register_mv(region): ...`) called from the loop. | **`[SILENT BUG]`** — Classic Python late-binding closure trap — without a wrapper function, every generated table binds to the **last** loop value. |
+| **Backfilling `AUTO CDC`** | Combining initial snapshot hydration with an ongoing `AUTO CDC` feed | Attach an `AUTO CDC FROM SNAPSHOT` (`once=True` / `ONCE`) flow alongside ongoing `AUTO CDC` flows on the same target. | **`[ERROR]`** — Supported for **SCD Type 1 only** (not SCD Type 2 or bitemporal), requires **Triggered** mode, identical key names/casing, matching sequence/version data types, no snapshot expectations, and no `IGNORE NULL UPDATES`. |
+| **Layout & Trigger Tuning** | Mixing Z-ORDER or setting pipeline-wide `pipelines.trigger.interval` across mixed flows | Use `CLUSTER BY (...)` or `CLUSTER BY AUTO` (`cluster_by_auto=True`).<br>Set `pipelines.trigger.interval` per table rather than pipeline-wide. | **`[SUBOPTIMAL: Cost / Latency]`** — Liquid Clustering replaces Z-ORDER. Default trigger intervals vary by flow type: **4s** streaming, **1m** complete Delta, **10m** complete non-Delta, **5m** real-time. |
 
 ---
 
@@ -79,8 +79,8 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 >   _metadata.file_path AS source_file
 > FROM STREAM read_files(
 >   '/Volumes/prod/raw/orders',
->   format => 'json',
->   schemaHints => 'zip STRING, amount DECIMAL(10,2)'
+>   format => 'json',                                -- options: json | csv | parquet | avro | orc | xml | text | binaryFile
+>   schemaHints => 'zip STRING, amount DECIMAL(10,2)' -- default read_files(): inferColumnTypes=true, useStrictGlobber=true
 > );
 >
 > -- 2. Temporary View (pipeline-private; never written to Unity Catalog; supports expectations)
@@ -120,7 +120,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 >     return (
 >         spark.readStream.format("cloudFiles")
 >         .option("cloudFiles.format", "json")
->         .option("cloudFiles.inferColumnTypes", "true")
+>         .option("cloudFiles.inferColumnTypes", "true")   # default in PySpark: false (all STRING); flipped to true in SQL read_files()
 >         .option("cloudFiles.schemaHints", "zip STRING, amount DECIMAL(10,2)")
 >         .load("/Volumes/prod/raw/orders")
 >         .select("*", F.col("_metadata.file_path").alias("source_file"))
@@ -159,7 +159,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 > [!example]- Data Quality Expectations & Quarantine Pattern (SQL & PySpark)
 > **Exam traps:**
 > - In Python, expectation decorators must sit **after** `@dp.table` / `@dp.materialized_view` / `@dp.temporary_view` and **before** `def`.
-> - Expectations can be attached to tables, MVs, and **temporary views**, but **not** to `@dp.append_flow`, sinks, or `AUTO CDC` targets.
+> - Expectations can be attached to tables, MVs, **temporary views**, and standard stream-based **`AUTO CDC` target streaming tables** (on the table DDL/definition, never on the flow itself), but **not** to `@dp.append_flow`, sinks, `AUTO CDC FROM SNAPSHOT`, or `REPLACE WHERE` flows.
 > - No subqueries, aggregates, or window functions inside an expectation expression.
 >
 > **SQL:**
@@ -257,7 +257,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 > def orders_eu():
 >     return spark.readStream.table("bronze_orders_eu")
 >
-> # 3. One-time historical backfill (once=True)
+> # 3. One-time historical backfill (once=True; default: False — re-runs ONLY on Full Refresh)
 > @dp.append_flow(target="all_region_orders", name="orders_2025_backfill", once=True)
 > def orders_backfill():
 >     return spark.read.parquet("/Volumes/prod/archive/orders_2025")
@@ -312,11 +312,11 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 >     source="raw_customers_cdc",
 >     keys=["customer_id"],
 >     sequence_by=F.struct("updated_at", "event_seq"),
->     ignore_null_updates=True,
+>     ignore_null_updates=True,                            # default: False; True preserves existing non-null values on partial updates
 >     apply_as_deletes=F.expr("operation = 'DELETE'"),
 >     # apply_as_truncates=F.expr("operation = 'TRUNCATE'"),  # SCD Type 1 ONLY!
 >     except_column_list=["operation", "_rescued_data"],
->     stored_as_scd_type="2",
+>     stored_as_scd_type="2",                              # options: "1" | "2" (default: "1")
 >     # Provide AT MOST ONE of the two below — both together throws a validation [ERROR]! (SCD Type 2 ONLY!)
 >     # track_history_column_list=["email", "tier"],        # only changes in these cols trigger a new SCD2 version
 >     track_history_except_column_list=["city"],            # all cols EXCEPT these trigger a new SCD2 version (default: track all)
@@ -345,7 +345,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 >         spark.readStream
 >         .format("cloudFiles")
 >         .option("cloudFiles.format", "json")
->         .option("cloudFiles.inferColumnTypes", "true")
+>         .option("cloudFiles.inferColumnTypes", "true")   # default in PySpark: false (all STRING); flipped to true in SQL read_files()
 >         .load("/Volumes/prod/raw/customers_cdc/")
 >     )
 >
@@ -453,11 +453,11 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 > 5. A new Unity Catalog pipeline still references `LIVE.bronze_orders` and converts a Streaming Table to a Materialized View in place via Full Refresh. What happens?
 >
 > > [!success]- Reveal Fixes
-> > 1. Never call Spark actions (`collect()`, `count()`, `toPandas()`) or writers (`save()`, `saveAsTable()`, `start()`, `toTable()`) inside dataset functions — pipeline code runs multiple times during planning. Return an unexecuted lazy DataFrame instead.
-> > 2. Materialized Views cannot use `STREAM(...)` (batch reads only), and Delta Lake time travel (`VERSION AS OF` / `TIMESTAMP AS OF`) is supported on **Streaming Tables**, not MVs.
-> > 3. Standard stream-based **`AUTO CDC` target streaming tables DO support expectations** (on `CREATE OR REFRESH STREAMING TABLE` / `dp.create_streaming_table`), whereas **`AUTO CDC FROM SNAPSHOT`**, **`REPLACE WHERE` flows**, and **sinks** do **not** (filter/validate upstream instead). `track_history_column_list` and `track_history_except_column_list` are **mutually exclusive** (and SCD Type 2 only). Downstream `spark.readStream` on an `AUTO CDC` target fails on `UPDATE`/`DELETE` commits — set `skipChangeCommits=True` or read with a **Materialized View**.
-> > 4. `APPLY AS TRUNCATE WHEN` / `apply_as_truncates` is supported for **SCD Type 1 only**, and explicit SCD Type 2 schemas **must** include `__START_AT` and `__END_AT` matching `sequence_by`'s type.
-> > 5. `LIVE.` is legacy syntax silently ignored in default UC publishing mode (reference tables by name or 3-level UC name). You **cannot** convert ST ↔ MV in place even with Full Refresh — drop the table or rename the dataset.
+> > 1. **`[ERROR]`** — Never call Spark actions (`collect()`, `count()`, `toPandas()`) or writers (`save()`, `saveAsTable()`, `start()`, `toTable()`) inside dataset functions — pipeline code runs multiple times during planning. Return an unexecuted lazy DataFrame instead.
+> > 2. **`[ERROR]`** — Materialized Views cannot use `STREAM(...)` (batch reads only), and Delta Lake time travel (`VERSION AS OF` / `TIMESTAMP AS OF`) is supported on **Streaming Tables**, not MVs.
+> > 3. **`[ERROR]`** — Standard stream-based **`AUTO CDC` target streaming tables DO support expectations** (on `CREATE OR REFRESH STREAMING TABLE` / `dp.create_streaming_table`), whereas **`AUTO CDC FROM SNAPSHOT`**, **`REPLACE WHERE` flows**, and **sinks** do **not** (filter/validate upstream instead). `track_history_column_list` and `track_history_except_column_list` are **mutually exclusive** (and SCD Type 2 only). Downstream `spark.readStream` on an `AUTO CDC` target fails on `UPDATE`/`DELETE` commits — set `skipChangeCommits=True` or read with a **Materialized View**.
+> > 4. **`[ERROR]`** — `APPLY AS TRUNCATE WHEN` / `apply_as_truncates` is supported for **SCD Type 1 only**, and explicit SCD Type 2 schemas **must** include `__START_AT` and `__END_AT` matching `sequence_by`'s type.
+> > 5. **`[SILENT BUG]` / `[ERROR]`** — `LIVE.` is legacy syntax silently ignored in default UC publishing mode (reference tables by name or 3-level UC name). You **cannot** convert ST ↔ MV in place even with Full Refresh — drop the table or rename the dataset.
 
 ## Sources
 

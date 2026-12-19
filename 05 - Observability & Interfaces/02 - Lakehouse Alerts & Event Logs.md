@@ -127,6 +127,8 @@ tags: [databricks, de-pro, alerts, event-logs, monitoring, lakeflow, data-qualit
 >
 > ```bash
 > # Create Lakehouse Alert v2 via Databricks CLI (executes as Service Principal!)
+> # empty_result_state: "OK" | "TRIGGERED" (unset often defaults to ERROR on 0 rows; avoid deprecated "UNKNOWN")
+> # rearm_seconds: cooldown between repeat notifications while alert stays TRIGGERED
 > databricks alerts-v2 create-alert --json '{
 >   "display_name": "DQ Anomaly Alert",
 >   "warehouse_id": "<sql_warehouse_id>",
@@ -137,9 +139,9 @@ tags: [databricks, de-pro, alerts, event-logs, monitoring, lakeflow, data-qualit
 >     "source": { "name": "table_name" },
 >     "comparison_operator": "NOT_EQUAL",
 >     "threshold": { "value": { "string_value": "" } },
->     "empty_result_state": "OK",                      // CRITICAL: default unset often marks zero rows as ERROR! Avoid deprecated "UNKNOWN"!
+>     "empty_result_state": "OK",
 >     "notification": {
->       "rearm_seconds": 3600                          // cooldown between repeat notifications while staying TRIGGERED
+>       "rearm_seconds": 3600
 >     }
 >   }
 > }'
