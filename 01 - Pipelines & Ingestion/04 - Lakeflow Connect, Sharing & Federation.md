@@ -95,10 +95,16 @@ tags: [databricks, de-pro, lakeflow-connect, delta-sharing, clean-rooms, federat
 > CREATE RECIPIENT IF NOT EXISTS partner_dbx
 >   USING ID 'aws:us-east-1:12345678-abcd-efgh-ijkl-9876543210ab';
 >
-> -- D2O Recipient: prefer OIDC Federation over long-lived static bearer tokens!
-> GRANT SELECT ON SHARE partner_sales_share TO RECIPIENT partner_dbx;  -- SELECT is the ONLY privilege grantable on a share!
+> -- D2O Recipient (Bearer Token): omit USING ID -> generates one-time activation link (.share file)
+> CREATE RECIPIENT IF NOT EXISTS partner_open;
+> DESCRIBE RECIPIENT partner_open;                     -- retrieve activation_link (rotate leaked tokens via ALTER RECIPIENT ... ROTATE TOKEN)
+> -- Prefer D2O OIDC Federation over long-lived static bearer tokens (configured via UI/CLI/REST API with IdP policy: Issuer, Subject claim, Subject, Audiences)
 >
-> -- Recipient side: mount share as a read-only Unity Catalog catalog
+> -- Grant access: SELECT is the ONLY privilege grantable on a share!
+> GRANT SELECT ON SHARE partner_sales_share TO RECIPIENT partner_dbx;
+> GRANT SELECT ON SHARE partner_sales_share TO RECIPIENT partner_open;
+>
+> -- Recipient side (D2D): mount share as a read-only Unity Catalog catalog
 > CREATE CATALOG IF NOT EXISTS shared_partner_sales
 >   USING SHARE provider_org.partner_sales_share;
 >
