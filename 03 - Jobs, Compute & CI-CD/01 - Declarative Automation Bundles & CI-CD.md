@@ -23,7 +23,7 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 
 | Pattern | When to Use | Key Mechanism | Exam Trade-Off / Trap |
 | :--- | :--- | :--- | :--- |
-| **Python Wheel (`artifacts: type: whl`)** | Modular Python packages, shared logic across jobs/pipelines/UDFs, strict CI/CD releases | `databricks bundle deploy` builds `dist/*.whl` automatically; attach via job `environments` & run with `python_wheel_task` (`named_parameters`) | Set `dynamic_version: true` to avoid stale Serverless wheel cache; best for unit testing with `pytest` |
+| **Python Wheel (`artifacts: type: whl`)** | Modular Python packages, shared logic across jobs/pipelines/UDFs, strict CI/CD releases | `databricks bundle deploy` builds `dist/*.whl` automatically; attach via job `environments` & run with `python_wheel_task` (`named_parameters` arrive via **`sys.argv` / `argparse`**, never kwargs or `dbutils.widgets`!) | Set `dynamic_version: true` to avoid stale Serverless wheel cache; best for unit testing with `pytest` |
 | **Plain Script (`spark_python_task`)** | Standalone glue scripts without cross-project reuse | Points directly to `../src/main.py`; accepts flat positional string `parameters` | No package versioning or entry-point reuse |
 | **Pipeline `utilities/` Folder** | Helper modules used **only** by one Lakeflow Pipeline | Pipeline `root_path` is auto-added to `sys.path` (`from utilities import cleaning`); excluded from DAG source scanning | **`[SUBOPTIMAL: Over-engineering]`** if packaged as a wheel for a single pipeline |
 | **Git Folder Notebook Source** | Collaborative SQL/Python notebooks tied to branch/tag reviews | Repo checked out in workspace; jobs reference notebook path | Does **not** manage job/pipeline YAML or environment overrides |
@@ -154,10 +154,29 @@ tags: [databricks, de-pro, dabs, ci-cd, git-folders, python-project]
 >     run_as:
 >       service_principal_name: 12345678-abcd-efgh-ijkl-9876543210ab  # prod execution identity (NEVER a personal user!)
 >     permissions:                                   # FULL ACL list: resource-level permissions REPLACE (not merge with) this block
->       - level: CAN_VIEW                            # Job/Pipeline ACLs: CAN_VIEW | CAN_MANAGE_RUN | CAN_MANAGE
+>       - level: CAN_VIEW                            # Job ACLs: CAN_VIEW | CAN_MANAGE_RUN | CAN_MANAGE · Pipeline ACLs: CAN_VIEW | CAN_RUN | CAN_EDIT | CAN_MANAGE
 >         group_name: data_analysts
 >     variables:
 >       catalog: prod_retail
+> ```
+>
+> **Wheel Entry Point (`pyproject.toml` + `argparse` Trap for `python_wheel_task`):**
+> ```toml
+> # pyproject.toml — maps entry_point: run_etl -> src/retail_pkg/main.py:main
+> [project.scripts]
+> run_etl = "retail_pkg.main:main"
+> ```
+> ```python
+> # src/retail_pkg/main.py
+> # TRAP: python_wheel_task passes named_parameters via sys.argv (--key=value),
+> # NEVER as Python function kwargs (def main(batch_date): -> TypeError!) and NEVER dbutils.widgets.get()!
+> import argparse
+>
+> def main():
+>     parser = argparse.ArgumentParser()
+>     parser.add_argument("--batch_date", required=True)
+>     args = parser.parse_args()
+>     print(f"Running ETL for {args.batch_date}")
 > ```
 
 > [!example]- CI/CD Flow: OAuth M2M + Bundle Deploy vs. Git Folder Sync

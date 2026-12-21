@@ -55,7 +55,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 | **Event Log** | Other users cannot query the event log, or deleting it breaks the pipeline | Query across all workspace pipelines via `system.lakeflow.pipeline_events`.<br>For a single pipeline, query `SELECT * FROM event_log('pipeline_id')` or explicitly **publish** the event log to UC in pipeline settings. | **`[ERROR]`** *(permission/update failure)* — Default UC event logs are hidden tables (`event_log_{pipeline_id}`) readable **only by the run-as user**. **Never delete** a published event log or its catalog/schema — future updates can fail. Delivery is best-effort. See [[02 - Lakehouse Alerts & Event Logs]]. |
 | **Schema & Stateful Evolution** | Non-backward-compatible changes fail an ST update | Enable column mapping (`delta.columnMapping.mode = 'name'`) early; to avoid Full Refresh, add a new column/flow or new ST + union via a view. | **`[ERROR]`** *(update blocked without reset)* / **`[SUBOPTIMAL: Recompute]`** — Column renames (without column mapping), type narrowing (`BIGINT` → `INT`), incompatible type changes (`STRING` → `INT`), hard column drops, and changing agg/join/dedup keys all require a **Full Refresh**. |
 | **Metaprogramming** | Defining `@dp.materialized_view` or `@dp.table` inside a Python `for` loop | Wrap the `@dp.*` decorator inside a factory function (`def register_mv(region): ...`) called from the loop. | **`[SILENT BUG]`** *(wrong filters/data)* — Classic Python late-binding closure trap — without a wrapper function, every generated table binds to the **last** loop value. |
-| **Backfilling `AUTO CDC`** | Combining initial snapshot hydration with an ongoing `AUTO CDC` feed | Attach an `AUTO CDC FROM SNAPSHOT` (`once=True` / `ONCE`) flow alongside ongoing `AUTO CDC` flows on the same target. | **`[ERROR]`** *(validation)* — Supported for **SCD Type 1 only** (not SCD Type 2 or bitemporal), requires **Triggered** mode, identical key names/casing, matching sequence/version data types, no snapshot expectations, and no `IGNORE NULL UPDATES`. |
+| **Backfilling `AUTO CDC`** | Combining initial snapshot hydration with an ongoing `AUTO CDC` feed | Attach an `AUTO CDC FROM SNAPSHOT` (`once=True` / `ONCE`) flow alongside ongoing `AUTO CDC` flows on the same target; in Python, `source=` accepts either a **table/view name** or a **callable** `next_snapshot_and_version(latest_version) -> (df, version) \| None` (optional `depends_on` orders staged flows). | **`[ERROR]`** *(validation)* — Supported for **SCD Type 1 only** (not SCD Type 2 or bitemporal), requires **Triggered** mode, identical key names/casing, matching sequence/version data types, no snapshot expectations, and no `IGNORE NULL UPDATES`. |
 | **Layout & Trigger Tuning** | Mixing Z-ORDER or setting pipeline-wide `pipelines.trigger.interval` across mixed flows | Use `CLUSTER BY (...)` or `CLUSTER BY AUTO` (`cluster_by_auto=True`).<br>Set `pipelines.trigger.interval` per table rather than pipeline-wide. | **`[SUBOPTIMAL: Cost / Latency]`** — Liquid Clustering replaces Z-ORDER. Default trigger intervals vary by flow type: **4s** streaming, **1m** complete Delta, **10m** complete non-Delta, **5m** real-time. |
 
 > [!info]- Deep Dive: Production Schema Evolution & Zero-Refresh Flow Migration
@@ -337,6 +337,7 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 > )
 >
 > # Periodic full snapshots -> SCD Type 2 (replaces legacy dlt.apply_changes_from_snapshot)
+> # source= accepts EITHER a table/view string name OR a Python callable returning (df, version) | None
 > dp.create_streaming_table("products_scd2")
 >
 > dp.create_auto_cdc_from_snapshot_flow(
@@ -344,6 +345,23 @@ tags: [databricks, de-pro, ldp, sdp, auto-cdc, iceberg]
 >     source="raw_products_snapshot",
 >     keys=["product_id"],
 >     stored_as_scd_type="2",
+> )
+>
+> # Callable mode: process ordered historical file snapshots until returning None
+> def next_snapshot_and_version(latest_snapshot_version):
+>     next_ver = 1 if latest_snapshot_version is None else latest_snapshot_version + 1
+>     path = f"/Volumes/prod/raw/snapshots/v{next_ver}"
+>     if not snapshot_exists(path):
+>         return None                                      # signals no more snapshots to process
+>     return (spark.read.parquet(path), next_ver)
+>
+> dp.create_auto_cdc_from_snapshot_flow(
+>     target="products_scd2",
+>     source=next_snapshot_and_version,
+>     keys=["product_id"],
+>     stored_as_scd_type="2",
+>     # once=True                                          # optional one-time backfill (SCD1 only w/ ongoing AUTO CDC)
+>     # depends_on=["init_flow"],                          # optional (Preview) predecessor flow name for staged ordering
 > )
 > ```
 >

@@ -43,7 +43,7 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 | **UC SQL UDF** | Writing simple mapping/masking logic as a Python UDF | `CREATE OR REPLACE FUNCTION cat.sch.fn(...) RETURNS ... RETURN ...` | **`[SUBOPTIMAL: Cost + Latency]`** if done in Python. UC SQL UDFs compile directly into Catalyst/Photon and are ideal for ABAC column masks/row filters. |
 | **Pandas vs. Iterator Pandas UDF** | Loading an ML model or large lookup dict inside a plain `Series -> Series` `@pandas_udf` | Use `@pandas_udf("double") def fn(batches: Iterator[pd.Series]) -> Iterator[pd.Series]:` and load state **once before the `for` loop** | **`[SUBOPTIMAL: Memory / Latency]`** — Plain Pandas UDF runs per batch (reloads model repeatedly); Iterator variant initializes once per **partition**. |
 | **Classic Python UDF** | Row-by-row serialization, Photon fallback, or unhandled `None` | Replace with built-in SQL / UC SQL UDF / Pandas UDF; guard `if x is None: return None` | **`[SUBOPTIMAL: Execution Time + Cost]`** *(pickle + Photon → JVM fallback)*. **`[ERROR]`** *(runtime Python `TypeError`/`AttributeError` on unexpected `None` values)*. |
-| **UC Python UDF `SECRETS` & `environment_version`** | Declaring `SECRETS (...)` with `environment_version = 'None'`, omitting version, or missing owner `READ SECRET` | Set **`environment_version = '6'`** inside `ENVIRONMENT (...)`; grant UDF **owner** `READ SECRET` at create time (callers need `EXECUTE` only) | **`[ERROR]`** *(DDL/runtime)* — `SECRETS (...)` requires `environment_version >= '6'` and owner `READ SECRET` on the 3-level UC secret (`catalog.schema.key`). On Classic compute, requires **DBR 19+ in Standard access mode** (Serverless & Pro/Serverless SQL Warehouses support it natively). **`[SUBOPTIMAL: Security]`** — Never return raw secret values in UDF output. |
+| **UC Python UDF `SECRETS` & `environment_version`** | Declaring `SECRETS (...)` with `environment_version = 'None'`, omitting version, missing owner `READ SECRET`, or running on Dedicated access mode | Set **`environment_version = '6'`** inside `ENVIRONMENT (...)`; grant UDF **owner** `READ SECRET` at create time (callers need `EXECUTE` only) | **`[ERROR]`** *(DDL/runtime)* — `SECRETS (...)` requires `environment_version >= '6'` and owner `READ SECRET` on the 3-level UC secret (`catalog.schema.key`). Supported on Serverless & SQL Warehouses (Classic requires **DBR 19+ Standard access mode**; direct invocation is **unsupported on Dedicated access mode**!). **`[SUBOPTIMAL: Security]`** — Never return raw secret values in UDF output. |
 | **UC Python UDF Isolation & Permissions** | Writing scratch files / calling `eval()` without `STRICT ISOLATION`, or granting callers `READ VOLUME` on wheel volume | Add `STRICT ISOLATION` when mutating state/files/env; grant callers `USE CATALOG`, `USE SCHEMA`, **`EXECUTE`** only | **`[SILENT BUG]`** *(cross-call state leak)* — Default shared isolation reuses sandboxes across UDFs with the same owner/session (faster & lower memory, but leaks global/filesystem state). Callers do **not** need `READ VOLUME` for the UDF's `.whl`. |
 | **`ai_query` Batch Failures** | Running `ai_query` over millions of rows with default `failOnError` or manual Python loops | Submit **one full-table query** with **`failOnError => false`** and **`responseFormat`** (JSON Schema or DDL `STRUCT<...>`); route error rows to DLQ | **`[ERROR]`** *(job abort)* — Default `failOnError => true` aborts the entire job on a single malformed generation or rate limit. **`[SUBOPTIMAL: Latency]`** — Never loop row-by-row; let Spark parallelize natively. |
 | **AI Function Cost Trap** | Embedding `ai_query()` / `ai_classify()` inside a standard SQL view queried repeatedly by BI | Materialize once into a Delta table (or incremental Streaming Table for new files/rows) | **`[SUBOPTIMAL: Cost + Latency]`** — A live SQL view re-invokes the LLM on every dashboard refresh. |
@@ -63,6 +63,7 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 | **Unstructured Document Pipeline** | Running `ai_extract` directly on raw PDF binary bytes or passing a string URI to `ai_parse_document` | Chain **`ai_parse_document(content [, options])`** where `content` is `BINARY` bytes (from `READ_FILES(..., format => 'binaryFile')`) or a UC `FILE` reference → downstream `ai_classify()` / `ai_extract()` | **`[ERROR]`** *(type mismatch)* — `ai_parse_document` requires `BINARY` bytes (or a UC `FILE` ref), **not** a string `file_uri`. **`[SUBOPTIMAL: Accuracy / Cost]`** — Sending unparsed raw PDF bytes directly into `ai_extract`/`ai_query`. |
 | **Python UDTFs & SQL Table Functions** | Trying to return multiple rows per input row from a scalar UDF | Use `@udtf(returnType=...)` (Python) or `CREATE FUNCTION ... RETURNS TABLE (...)` (SQL) | **`[ERROR]`** — Scalar UDFs must return 1 value per row (1-to-1). Use UDTFs/table functions for 1-to-many expansions. |
 | **Streaming AI Enrichment** | Re-scoring historical rows on every batch job run | Pair Auto Loader (`cloudFiles`) on a UC Volume with a **Streaming Table** calling `ai_parse_document`/`ai_query` | **`[SUBOPTIMAL: Cost]`** — Incremental Streaming Tables invoke AI inference **exactly once** per newly arriving record/document. |
+| **Multi-Col Iterator UDFs & `mapInPandas`/`applyInPandas`** | Passing two separate `Iterator[pd.Series]` args, decorating `mapInPandas`/`applyInPandas` with `@pandas_udf`, or skewed group OOM | Multi-col Iterator: `Iterator[Tuple[pd.Series, pd.Series]] -> Iterator[pd.Series]`.<br>`mapInPandas`/`applyInPandas`: pass a **plain Python function** (no `@pandas_udf`). | **`[ERROR]`** — Multiple `Iterator` args or `@pandas_udf` on `mapInPandas`/`applyInPandas` fail. **`[SUBOPTIMAL: OOM]`** — `applyInPandas` loads each **entire group** into a single worker's RAM (skew risk). |
 | **UC Python UDF Determinism** | Expecting Spark to cache/optimize repeated calls to a pure UC Python UDF | Declare **`DETERMINISTIC`** explicitly when output depends solely on input | **`[SUBOPTIMAL: Latency]`** — UC Python UDFs default to **`NOT DETERMINISTIC`**. |
 
 > [!info]- Deep Dive: UC Python UDF Sandbox Sharing vs. `STRICT ISOLATION` & Production `ai_query` DLQ Pattern
@@ -126,7 +127,7 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 
 > [!example]- PySpark Pandas UDF vs. Iterator Pandas UDF (Partition-Level Init)
 > ```python
-> from typing import Iterator
+> from typing import Iterator, Tuple
 > import pandas as pd
 > from pyspark.sql.functions import pandas_udf
 >
@@ -137,6 +138,20 @@ tags: [databricks, de-pro, udfs, unity-catalog, ai-functions, ai-query]
 >     multiplier = load_model_once()                   # runs once per partition, NOT once per batch/row
 >     for batch in batches:
 >         yield batch.fillna(0.0) * multiplier
+>
+> # Multi-column Iterator Pandas UDF: MUST use ONE Iterator[Tuple[...]] (two separate Iterator args throw [ERROR]!)
+> @pandas_udf("double")
+> def weighted_score(batches: Iterator[Tuple[pd.Series, pd.Series]]) -> Iterator[pd.Series]:
+>     for val, weight in batches:
+>         yield val.fillna(0.0) * weight.fillna(1.0)
+>
+> # mapInPandas / applyInPandas take a PLAIN function (NEVER decorate with @pandas_udf!)
+> # Trap: applyInPandas loads each ENTIRE group into one worker's RAM (OOM risk on skewed keys)
+> def transform_pdf(batches: Iterator[pd.DataFrame]) -> Iterator[pd.DataFrame]:
+>     for pdf in batches:
+>         yield pdf.assign(score=pdf["val"] * 2)
+>
+> mapped_df = df.mapInPandas(transform_pdf, schema="id INT, val DOUBLE, score DOUBLE")
 > ```
 
 > [!example]- Production Batch `ai_query()` (`responseFormat` + `failOnError => false`) & Built-in Doc Pipeline

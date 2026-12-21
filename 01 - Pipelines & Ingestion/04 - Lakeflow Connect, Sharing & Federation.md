@@ -46,7 +46,7 @@ tags: [databricks, de-pro, lakeflow-connect, delta-sharing, clean-rooms, federat
 | **SQL Server Read-Replica Trap** | Pointing Lakeflow Connect at a SQL Server read replica / standby to offload primary | Connect directly to the **primary** database with CDC or Change Tracking enabled | **`[ERROR]`** *(unsupported source)* — Read replicas and secondary standbys are unsupported by Lakeflow Connect SQL Server CDC. |
 | **Delta Sharing + DVs / Row Filters / ABAC** | Sharing DV/column-mapped tables without `WITH HISTORY`, per-table masks, or ABAC tables | `ALTER SHARE s ADD TABLE t WITH HISTORY;` + Delta-capable recipient (DBR 14.1+ batch / 14.2+ streaming/CDF or `delta-sharing-spark` 3.1+); share curated views if masking external partners | **`[ERROR]`** *(share blocked)* — DV/column-mapped tables require `WITH HISTORY`; manual per-table Row Filters/Column Masks **block** Delta Sharing entirely; **`SELECT` is the only privilege** grantable on a share. **`[SILENT BUG]`** *(raw data exposure)* — ABAC-governed tables *can* be shared **only if the share owner is in the policy's `EXCEPT` clause**, meaning the provider's ABAC filter/mask is **not** applied to recipients! |
 | **D2O Static Token vs. OIDC** | Handing long-lived static bearer tokens (`.share` files) to enterprise external consumers | Use **D2D** whenever recipient has UC metastore; use **OIDC Federation** (IdP JWT → short-lived OAuth) for D2O | **`[SUBOPTIMAL: Security]`** — Static bearer tokens increase leak/rotation risk compared to short-lived OIDC tokens. |
-| **Clean Rooms Raw Access Myth** | Expecting to run `SELECT *` on a partner's raw table outside the Clean Room | Execute pre-approved notebooks/SQL inside the isolated Serverless Clean Room and write agreed **output tables** | **`[ERROR]`** *(permission denied)* — Collaborators never get direct raw read access to each other's underlying tables. |
+| **Clean Rooms Raw Access & Output Tables** | Expecting `SELECT *` on a partner's raw table, trying to append to/save views as output tables, or assuming teammates can read them | Execute pre-approved notebooks/SQL inside the isolated Serverless Clean Room and write agreed **output tables** (or a **shared output schema** if all collaborators need access) | **`[ERROR]`** *(permission/type)* — Collaborators never get direct raw read access to each other's base tables. Output tables support **tables only** (no views/volumes), are **read-only**, create a **new schema per run** (cannot append), and are capped at **100/run**. **`[SILENT BUG]`** *(expiry/access)* — Output tables **auto-expire after 30 days** and grant `SELECT` **only to the runner principal by default** (teammates need explicit `GRANT SELECT` from an admin/owner). |
 | **Federation Pushdown Breakers** | Joining tables across *two different* connections, implicit type casts, or Python UDFs inside federated SQL | Confirm pushdown via **Query Profile** foreign scan node or `EXPLAIN FORMATTED` (`PushedFilters` / `PushedAggregates`); replicate hot tables via Lakeflow Connect | **`[SUBOPTIMAL: Network / Full Pull]`** — Non-pushable ops pull entire external tables over JDBC into Databricks memory and can exhaust OLTP DB CPU/connections! |
 | **Pub/Sub Shared Subscription Trap** | Two independent Structured Streaming jobs reading the same Pub/Sub `subscriptionId` | Create a **dedicated Pub/Sub subscription per independent streaming query** (on the same topic) | **`[SILENT BUG]`** *(missing events)* — Pub/Sub load-balances messages across subscribers sharing a subscription, so each stream receives only a random *subset* of events! |
 
@@ -61,7 +61,7 @@ tags: [databricks, de-pro, lakeflow-connect, delta-sharing, clean-rooms, federat
 
 | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
-| **Catalog vs. Query Federation** | Using JDBC Query Federation to read an external Glue/HMS table whose Parquet/Iceberg files live in S3/ADLS | Use **Catalog Federation** (reads cloud files directly via External Locations, bypassing DB compute) | **`[SUBOPTIMAL: Latency / Source Load]`** — Query Federation routes reads through an external SQL engine; Catalog Federation reads open storage directly. |
+| **Catalog vs. Query Federation** | Using JDBC Query Federation to read an external Glue/HMS/Iceberg table whose Parquet/Iceberg files live in S3/ADLS | Use **Catalog Federation** (Glue, HMS, or **Iceberg REST** foreign catalog reads cloud files directly via External Locations, bypassing DB compute) | **`[SUBOPTIMAL: Latency / Source Load]`** — Query Federation routes reads through an external SQL engine; Catalog Federation reads open Parquet/Iceberg storage directly. |
 | **`binaryFile` Ingestion Nuances** | Expecting schema evolution on `binaryFile`, or OOMing on multi-hundred-MB PDFs | Fixed schema (`path`, `modificationTime`, `length`, `content`); use Auto Loader + `pathGlobFilter` + `cloudFiles.maxBytesPerTrigger` | **`[ERROR]`** — `text` and `binaryFile` formats do **not** support schema evolution. |
 | **Kinesis & Kafka Auth / Offsets / Fan-Out** | Hardcoding AWS keys, throttling shared shard reads, or changing `startingOffsets`/`initialPosition` on an existing checkpoint | Use UC **`serviceCredential`** (DBR 16.1+; UC Connection on DBR 19+); use `consumerMode="efo"` (Enhanced Fan-Out) if multiple streams share Kinesis shards; rotate `checkpointLocation` to replay | **`[SUBOPTIMAL: Security]`** (hardcoded keys). **`[SUBOPTIMAL: Latency]`** (default `consumerMode="polling"` shares 2 MB/s/shard across consumers vs. dedicated 2 MB/s/shard push in `efo`). **`[SILENT BUG]`** — Existing checkpoints silently ignore `initialPosition` (`latest` / `trim_horizon`) and `startingOffsets` (`latest` / `earliest`). |
 | **Iceberg Targets & External Reads** | Writing `AUTO CDC` or Hive `partition_cols` to a managed Iceberg pipeline table | Use **Liquid Clustering (`cluster_by`)** + Iceberg v3+ change tracking (or Delta ST + **UniForm** for `AUTO CDC`!) | **`[ERROR]`** — See [[01 - Lakeflow Declarative Pipelines]] and [[04 - Data Modeling & Metric Views]]. |
@@ -137,7 +137,18 @@ tags: [databricks, de-pro, lakeflow-connect, delta-sharing, clean-rooms, federat
 >     .load()
 > )
 >
-> # 2. Incremental binaryFile ingestion via Auto Loader (PDFs/images/audio -> feeds ai_parse_document!)
+> # 2. Google Cloud Pub/Sub via Unity Catalog Service Credential (DBR 16.1+; separate subscriptionId per independent stream!)
+> pubsub_df = (
+>     spark.readStream
+>     .format("pubsub")
+>     .option("subscriptionId", "orders-sub-job-a")      # unique per independent consumer to avoid load-balanced splits!
+>     .option("topicId", "orders-topic")
+>     .option("projectId", "my-gcp-project")
+>     .option("serviceCredential", "pubsub_prod_cred")   # requires GRANT ACCESS ON SERVICE CREDENTIAL
+>     .load()
+> )
+>
+> # 3. Incremental binaryFile ingestion via Auto Loader (PDFs/images/audio -> feeds ai_parse_document!)
 > # Fixed schema: path (STRING), modificationTime (TIMESTAMP), length (LONG), content (BINARY)
 > pdf_df = (
 >     spark.readStream
@@ -150,6 +161,15 @@ tags: [databricks, de-pro, lakeflow-connect, delta-sharing, clean-rooms, federat
 > ```
 >
 > ```sql
+> -- SQL Streaming Table equivalent for Pub/Sub
+> CREATE OR REFRESH STREAMING TABLE prod.bronze.pubsub_orders
+> AS SELECT * FROM STREAM read_pubsub(
+>   subscriptionId => 'orders-sub-job-a',
+>   topicId => 'orders-topic',
+>   projectId => 'my-gcp-project',
+>   serviceCredential => 'pubsub_prod_cred'
+> );
+>
 > -- SQL Streaming Table equivalent for binaryFile (Auto Loader under the hood)
 > CREATE OR REFRESH STREAMING TABLE prod.bronze.raw_invoices
 > AS SELECT path, modificationTime, length, content

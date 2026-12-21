@@ -40,7 +40,7 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 
 | System Table | What It Tracks | Key Columns & Join Pattern | Outcome Tag, Exam Caveats & Traps |
 | :--- | :--- | :--- | :--- |
-| **`system.compute.clusters`**<br>*(Regional · SCD Type 2)* | Full configuration history of every classic cluster (worker counts, autoscaling, node types, Photon, custom tags). | `cluster_id`, `cluster_name`, `driver_node_type`, `worker_node_type`, `QUALIFY ROW_NUMBER() ... ORDER BY change_time DESC = 1` | **`[SILENT BUG]`** — **SCD Type 2:** Always deduplicate to the latest `change_time` before joining to `billing.usage` or `node_timeline`, or you will multiply rows. Classic clusters only — serverless workloads don't create rows here. |
+| **`system.compute.clusters`**<br>*(Regional · SCD Type 2)* | Full configuration history of every classic cluster (worker counts, autoscaling, node types, Photon, custom tags). | `(workspace_id, cluster_id)`, `cluster_name`, `driver_node_type`, `worker_node_type`, `QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, cluster_id ORDER BY change_time DESC) = 1` | **`[SILENT BUG]`** — **SCD Type 2:** Always deduplicate by `(workspace_id, cluster_id)` to the latest `change_time` before joining to `billing.usage` or `node_timeline`, or you will multiply rows. Classic clusters only — serverless workloads don't create rows here. |
 | **`system.compute.node_timeline`**<br>*(Regional)* | Minute-by-minute hardware telemetry per node: CPU, memory, swap, network bytes. | `cluster_id`, `driver = true`, `AVG(cpu_user_percent)`, `MAX(mem_used_percent)`, `mem_swap_percent`, `end_time` | **`[SILENT BUG]`** *(empty on Serverless)* — Classic clusters only (Serverless logs no node rows here). Primary table for spotting **over-provisioned clusters** (low CPU/memory) or **driver bottlenecks** (`driver = true` vs. workers). |
 | **`system.compute.warehouses`** &<br>**`system.compute.warehouse_events`**<br>*(Regional)* | SQL Warehouse configuration history (`warehouses`, SCD2) and lifecycle/scaling events (`start`, `stop`, cluster scaling). | `warehouse_id`, `event_type`, `cluster_count`, `event_time` | **`[SILENT BUG]`** *(SCD2 join multiplication)* — Deduplicate `warehouses` by latest `change_time`. Use alongside `system.query.history` to diagnose queueing, cold-start latency, or aggressive auto-stop causing frequent restarts. |
 | **`system.lakeflow.pipeline_events`**<br>*(Regional · 395d · Append-only)* | Account/region-wide Lakeflow Declarative Pipelines event log — flow progress, DQ expectations, lifecycle events, errors. | `pipeline_id`, `origin.flow_name`, `event_type`, `level`, `message`, `event_time` | **`[SILENT BUG]`** *(sentinel skew)* — GA as `system.lakeflow.pipeline_events`. **Retains history even after a pipeline is deleted**. Exclude `flow_name = 'pipelines.flowTimeMetrics.missingFlowName'` when grouping metrics by flow. See [[02 - Lakehouse Alerts & Event Logs]]. |
@@ -62,6 +62,7 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 > | **`system.access.clean_room_events`**<br>*(Regional · Preview)* | Databricks Clean Rooms actions: creation, asset updates/reviews, notebook/JAR run starts & completions. | `clean_room_name`, `event_type`, `initiator_collaborator_alias`, `central_clean_room_id` | **`[SILENT BUG]`** *(unattributed cost)* — Join to `system.billing.usage` via `usage_metadata.central_clean_room_id` to attribute Clean Room compute costs. |
 > | **`system.marketplace.listing_access_events`** &<br>**`listing_funnel_events`**<br>*(Regional · 395d)* | Provider-side Databricks Marketplace analytics: consumer requests/downloads and listing views/clicks. | `listing_name`, `event_type` | **`[SILENT BUG]`** *(missing recent events)* — Auto-enabled on listing creation; records typically arrive within ~1 hour. |
 > | **`system.compute.node_types`** &<br>**`system.compute.instance_events`**<br>*(Regional · 395d)* | Cloud instance hardware specs (vCPU, memory, GPU per `node_type`) and instance lifecycle/spot-interruption events. | `node_type`, `core_count`, `memory_mb`, `gpu_count` | **`[SILENT BUG]`** *(missing spot context)* — Join `node_types` with `clusters` or `node_timeline` for core-hours / memory-GB-hours; check `instance_events` for spot preemptions. |
+> | **`system.billing.cost`**<br>*(Global · Beta)* | Pre-computed USD spend (including add-ons & standard pricing tiers) without manual `list_prices` multiplication. | Join to `system.billing.usage` on `related_usage_record_id = record_id` | **`[SILENT BUG]`** *(Beta / preview availability)* — Verify enablement in account; for GA public-rate attribution use `usage` + `list_prices`. |
 > | **`system.serving.served_entities`**<br>*(Regional)* | Model Serving endpoint/entity configurations and lifecycle history. | `endpoint_name`, `entity_name`, `created_by`, `delete_time IS NULL` | **`[SILENT BUG]`** *(deleted entities included without `delete_time IS NULL`)* — Joined with `system.billing.usage` for AI/Model Serving cost attribution. |
 
 ---
@@ -75,7 +76,7 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 >   SUM(usage_quantity) AS dbus
 > FROM system.billing.usage
 > WHERE usage_date >= current_date() - 30
->   AND billing_origin_product = 'JOBS'                -- options e.g.: JOBS | DLT | SQL | MODEL_SERVING | ALL_PURPOSE
+>   AND billing_origin_product = 'JOBS'                -- options e.g.: JOBS | DLT | SQL | MODEL_SERVING | INTERACTIVE | PREDICTIVE_OPTIMIZATION (NEVER 'ALL_PURPOSE' — that lives in sku_name!)
 > GROUP BY 1
 > ORDER BY 2 DESC;
 >
@@ -90,7 +91,7 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 >   ON u.cloud = lp.cloud
 >  AND u.sku_name = lp.sku_name
 >  AND u.usage_start_time >= lp.price_start_time
->  AND (u.usage_start_time <= lp.price_end_time OR lp.price_end_time IS NULL)
+>  AND (u.usage_start_time < lp.price_end_time OR lp.price_end_time IS NULL)
 > GROUP BY 1;
 >
 > -- 3. system.access.audit (Regional)
@@ -153,15 +154,17 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 > GROUP BY t.workspace_id, t.job_id, j.name, t.job_run_id, t.run_id, t.task_key;
 >
 > -- 7. system.lakeflow.pipeline_update_timeline (Regional | 395d)
-> -- Updates are sliced into time periods; aggregate by (workspace_id, pipeline_id, update_id).
+> -- TRAP: Long updates are sliced into hourly rows where intermediate slices have result_state IS NULL.
+> -- Aggregate by (workspace_id, pipeline_id, update_id) and take MAX(result_state) — NEVER GROUP BY result_state!
 > SELECT
+>   workspace_id,
 >   pipeline_id,
 >   update_id,
->   result_state,
+>   MAX(result_state) AS final_result_state,
 >   MIN(period_start_time) AS started_at,
 >   MAX(period_end_time) AS ended_at
 > FROM system.lakeflow.pipeline_update_timeline
-> GROUP BY 1, 2, 3;
+> GROUP BY workspace_id, pipeline_id, update_id;
 >
 > -- 8. system.storage.predictive_optimization_operations_history (Regional)
 > -- Per-operation DBUs are ESTIMATED_DBU when multiple ops share a cluster.
@@ -184,13 +187,14 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 > -- TRAP: Deduplicate to latest change_time before joining to billing/node_timeline.
 > -- Classic clusters only (serverless does not create rows here).
 > SELECT
+>   workspace_id,
 >   cluster_id,
 >   cluster_name,
 >   driver_node_type,
 >   worker_node_type
 > FROM system.compute.clusters
 > QUALIFY ROW_NUMBER() OVER (
->   PARTITION BY cluster_id
+>   PARTITION BY workspace_id, cluster_id
 >   ORDER BY change_time DESC
 > ) = 1;
 >
@@ -323,9 +327,9 @@ tags: [databricks, de-pro, system-tables, monitoring, billing, audit]
 > 5. An admin queries `system.access.audit` from a US-East workspace expecting to see audit events from an EU-West workspace. Why are they missing?
 >
 > > [!success]- Reveal Fixes
-> > 1. **`[SILENT BUG]`** — `list_prices` is **SCD Type 2**. You must join on `u.cloud = lp.cloud` AND `u.usage_start_time >= lp.price_start_time AND (u.usage_start_time <= lp.price_end_time OR lp.price_end_time IS NULL)`.
+> > 1. **`[SILENT BUG]`** — `list_prices` is **SCD Type 2**. You must join on `u.cloud = lp.cloud` AND `u.usage_start_time >= lp.price_start_time AND (u.usage_start_time < lp.price_end_time OR lp.price_end_time IS NULL)`.
 > > 2. **`[SILENT BUG]`** — `job_run_timeline` logs **`0`** for duration on modern multi-task jobs (use **`job_task_run_timeline`**). Also, long runs are sliced into **hourly rows** — aggregate by `run_id` instead of counting rows.
-> > 3. **`[SILENT BUG]`** — `system.compute.clusters` is **SCD Type 2** (classic clusters only) — deduplicate to the latest `change_time` via `QUALIFY ROW_NUMBER() OVER (PARTITION BY cluster_id ORDER BY change_time DESC) = 1`.
+> > 3. **`[SILENT BUG]`** — `system.compute.clusters` is **SCD Type 2** (classic clusters only) — deduplicate to the latest `change_time` via `QUALIFY ROW_NUMBER() OVER (PARTITION BY workspace_id, cluster_id ORDER BY change_time DESC) = 1`.
 > > 4. **`[SILENT BUG]`** — `statement_text` is **masked by default** unless the caller is an Account Admin or a member of `databricks_pii_access`.
 > > 5. **`[SILENT BUG]`** — Operational tables (`access`, `compute`, `lakeflow`, `query`, `storage`) are **Regional** — query from a workspace inside the EU-West region. (Only `system.billing.*` and `workspaces_latest` are Global.)
 

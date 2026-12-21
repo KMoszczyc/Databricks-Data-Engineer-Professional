@@ -35,7 +35,7 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 | **Metric View Query Syntax** | Running `SELECT * FROM sales_mv` or omitting `MEASURE()` | Explicitly list dimensions and wrap every measure in **`MEASURE(metric_name)`** | **`[ERROR]`** — `SELECT *` and bare measure references are forbidden when querying UC Metric Views. |
 | **Metric View Measure Expressions** | Referencing a derived field by name inside a `measure` (including `FILTER (WHERE ...)`) | Inline the underlying source column expression directly inside the measure YAML | **`[ERROR]`** — Measure expressions cannot reference derived fields by name. |
 | **Metric View Join Restrictions** | Source/dim tables contain `ARRAY`/`MAP` along join path, invalid `cardinality` YAML, or unverified `rely` | Flatten `ARRAY`/`MAP` before joining; use `cardinality: many_to_one` *(default)* or `one_to_many` with `on:` or `using:`; set `rely: at_most_one_match: true` only when uniqueness is guaranteed | **`[ERROR]`** *(plan/YAML validation)* — `ARRAY`/`MAP` columns in join paths or invalid `cardinality` strings fail (joins execute as **`LEFT OUTER JOIN`** by default). **`[SILENT BUG]`** *(fan-out / wrong totals)* — `rely: at_most_one_match: true` is **not validated at runtime**; duplicate dimension keys silently distort totals! |
-| **Metric View Materialization & ABAC** | Enabling `materialization` over masked/ABAC source tables, or attaching ABAC directly to a Metric View | Remove `materialization` if base tables carry masks/ABAC; always attach ABAC policies to **underlying source tables** | **`[ERROR]`** *(DDL/refresh failure)* — Materializing a Metric View fails if any source table uses row filters, column masks, or ABAC. ABAC cannot target a Metric View object directly. **Permissions nuance:** Callers need `SELECT` on the Metric View only (base-table access uses **owner's** privileges, while base-table row filters/masks/ABAC evaluate against the **querying user**!). |
+| **Metric View Materialization & ABAC** | Enabling `materialization` over masked/ABAC source tables or parameterized views, or attaching ABAC directly to a Metric View | Remove `materialization` if base tables carry masks/ABAC or the view defines runtime `parameters`; always attach ABAC policies to **underlying source tables** | **`[ERROR]`** *(DDL/refresh failure)* — Materializing a Metric View fails if any source table uses row filters, column masks, or ABAC, **or if the Metric View defines runtime `parameters`**. ABAC cannot target a Metric View object directly. **Permissions nuance:** Callers need `SELECT` on the Metric View only (base-table access uses **owner's** privileges, while base-table row filters/masks/ABAC evaluate against the **querying user**!). |
 | **Star Schema Layout & Compaction** | Partitioning a 200 GB fact table by high-cardinality `customer_id` or `hour` | Use **Liquid Clustering** (`CLUSTER BY (order_date, customer_id)`) + Predictive Optimization compaction | **`[SUBOPTIMAL: Tiny Files / Full Scan]`** — High-cardinality partitioning creates millions of small files and metadata bottlenecks. |
 | **Fan-Out / Double-Counting** | Joining 1-to-many fact-to-line-item tables *before* summing order-level totals | Aggregate to each table's grain before joining, or define measures at exact grain in a Star Schema / Metric View | **`[SILENT BUG]`** *(inflated KPIs)* — Multiplicative join fan-out silently inflates `SUM(order_total)` and `COUNT(*)`! |
 
@@ -51,7 +51,7 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 | Category | Edge Case / Trap | Exam-Safe Pattern / Fix | Outcome Tag, Why & Key Caveat |
 | :--- | :--- | :--- | :--- |
 | **Declarative PK / FK (`NOT ENFORCED` + `RELY`)** | Assuming UC `PRIMARY KEY` blocks duplicate inserts, or adding `RELY` on dirty keys | Validate uniqueness in ETL/expectations **before** declaring `PRIMARY KEY (...) NOT ENFORCED RELY` (default when omitted: `NORELY`) | **`[SILENT BUG]`** *(corrupt totals)* — UC PK/FK constraints are **informational only** (never enforced on writes!). Default `NORELY` skips join elimination; adding **`RELY`** when duplicates actually exist causes silent wrong optimizer join-elimination results. |
-| **Metric View `materialization` Engine** | Manually maintaining duplicate Gold MV tables alongside a Metric View | Configure top-level `materialization:` (`schedule`, `mode`, `materialized_views`) inside the Metric View YAML | **`[SUBOPTIMAL: Ops]`** — Automated Lakeflow pipelines refresh the underlying MVs and rewrite SQL queries transparently via **aggregate-aware query rewriting**. |
+| **Metric View `materialization` Engine** | Manually maintaining duplicate Gold MV tables alongside a Metric View, or mixing `partition_by` + `cluster_by` | Configure top-level `materialization:` (`schedule`, `mode`, `materialized_views`) inside the Metric View YAML (`cluster_by: { cols: [...] }` or `{ auto: true }`) | **`[SUBOPTIMAL: Ops]`** — Automated Lakeflow pipelines refresh the underlying MVs and rewrite SQL queries transparently via **aggregate-aware query rewriting**. **`[ERROR]`** — Cannot mix `partition_by` and `cluster_by` in the same materialization config. |
 | **Surrogate Keys (`IDENTITY`)** | Using `IDENTITY` columns on Materialized Views or `AUTO CDC FROM SNAPSHOT` targets | Use `GENERATED ALWAYS/BY DEFAULT AS IDENTITY` on **Delta / Streaming Tables** only | **`[SILENT BUG]`** on MVs (keys may recompute on refresh). **`[ERROR]`** on `AUTO CDC FROM SNAPSHOT` targets. See [[01 - Lakeflow Declarative Pipelines]]. |
 | **SCD Type 2 Point-in-Time Join** | Joining facts to SCD2 dim without temporal filter, using `BETWEEN`, or `INNER JOIN` on late facts | `LEFT JOIN` + half-open predicate: `f.order_ts >= d.__START_AT AND (f.order_ts < d.__END_AT OR d.__END_AT IS NULL)` | **`[SILENT BUG]`** *(duplicated or dropped facts)* — Omitting temporal bounds multiplies facts across all versions; **`BETWEEN`** double-matches exact boundary timestamps **and** drops active rows (`__END_AT IS NULL`); **`INNER JOIN`** drops late facts predating the earliest `__START_AT`. |
 | **Balanced File Sizes / Compaction** | Giant files slowing Silver merges vs. tiny files slowing Gold BI | `'delta.tuneFileSizesForRewrites' = 'true'` for merge-heavy Silver tables; `OPTIMIZE` / PO for Gold serving tables | **`[SUBOPTIMAL: Write Amp / Latency]`** — Keep file sizes aligned to workload read vs. rewrite pattern. See [[01 - Delta Optimization, Caching & Query Profile]]. |
@@ -110,9 +110,8 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 >     expr: COUNT(source.order_id)
 >   - name: avg_order_value
 >     expr: SUM(source.amount - source.discount) / COUNT(source.order_id)
-> materialization:                                   # [ERROR] if any source table has row filters, masks, or ABAC!
->   schedule:
->     every: 6 hours
+> materialization:                                   # [ERROR] if any source table has row filters/masks/ABAC, or if view defines `parameters`!
+>   schedule: every 6 hours                          # flat string (e.g. `every 6 hours` or CRON), NOT a nested map!
 >   mode: relaxed                                    # allows aggregate-aware rewrite using latest scheduled MV snapshot
 >   materialized_views:
 >     - name: baseline_flat
@@ -125,7 +124,7 @@ tags: [databricks, de-pro, data-modeling, metric-views, materialized-views, iceb
 >       measures:
 >         - net_revenue
 >         - order_count
->       cluster_by:
+>       cluster_by:                                    # alternative: `cluster_by: { auto: true }` (cannot mix w/ `partition_by`!)
 >         cols:
 >           - order_year
 >           - market_segment
